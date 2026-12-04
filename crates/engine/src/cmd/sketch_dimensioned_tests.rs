@@ -789,3 +789,49 @@ fn the_reply_sketch_counts_what_locate_placed() {
     assert_eq!(out["located"], json!([]), "{out}");
     assert_eq!(out["sketch"]["dof"], json!(dof(&mut s)));
 }
+
+#[test]
+fn three_d_line_typed_length_and_definition_drive_3d_distance_and_undo() {
+    let mut s = session();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let undo = s.undo.len();
+    let out = draw(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 10, 10]]}), json!({"length": "len = 30"}));
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    assert_eq!(out["defined"], json!(["len"]), "{out}");
+    let len_param = s.doc.param("len").unwrap();
+    assert_eq!((len_param.expr.as_str(), len_param.unit.as_str(), len_param.model), ("30", "mm", false));
+    let wire_id = out["curves"][0].as_str().unwrap().to_string();
+    let wire_len = |s: &Session| {
+        let sk = sketch(s);
+        let w = &sk.wires[sk.wire_index(&wire_id).unwrap()];
+        w.fit[0].dist(w.fit[1])
+    };
+    close(wire_len(&s), 30.0);
+    assert!(sketch(&s).wire_constraints.iter().any(|c| matches!(
+        &c.kind,
+        solidcraft_sketch::WireConstraintKind::Distance { .. }
+            if c.param.as_deref().and_then(|p| s.doc.param(p)).is_some_and(|p| p.expr == "len")
+    )));
+    let res = run(&mut s, "parameters.change", json!({"name": "len", "expression": "45 mm"}));
+    assert_eq!(res["errors"], json!([]));
+    close(wire_len(&s), 45.0);
+    let sk = sketch(&s);
+    let w = &sk.wires[sk.wire_index(&wire_id).unwrap()];
+    let delta = w.fit[1] - w.fit[0];
+    let unit = 1.0 / 3.0_f64.sqrt();
+    assert!(delta.dist(solidcraft_kernel::api::record::Vec3::new(45.0 * unit, 45.0 * unit, 45.0 * unit)) < 1e-6, "{delta:?}");
+    run(&mut s, "edit.undo", json!({}));
+    close(wire_len(&s), 30.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(sketch(&s).wires.is_empty());
+    assert!(sketch(&s).wire_constraints.is_empty());
+    assert!(s.doc.param("len").is_none());
+
+    // A plain numeric typed length also attaches a driving 3D Distance constraint.
+    let num = draw(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [0, 5, 0]]}), json!({"length": 25}));
+    let num_id = num["curves"][0].as_str().unwrap().to_string();
+    let sk = sketch(&s);
+    let w = &sk.wires[sk.wire_index(&num_id).unwrap()];
+    close(w.fit[0].dist(w.fit[1]), 25.0);
+    assert!(sk.wire_constraints.iter().any(|c| matches!(c.kind, solidcraft_sketch::WireConstraintKind::Distance { .. })));
+}

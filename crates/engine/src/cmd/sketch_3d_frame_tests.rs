@@ -2741,3 +2741,23 @@ fn blend_curve3d_needs_a_3d_sketch_and_two_curve_ends_and_changes_nothing_when_r
     // The free ends of the two lines can be joined: it closes the path.
     run(&mut s, BLEND, json!({"a": format!("{b}.end"), "b": format!("{a}.start")}));
 }
+
+#[test]
+fn mixed_3d_and_planar_lines_take_driving_angle_dimension() {
+    let (mut s, sketch) = sketch_3d();
+    let planar = run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "infer": false}))["curves"][0].as_str().unwrap().to_string();
+    let line3d = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [format!("{line3d}.start")]}));
+    let dim = run(&mut s, "sketch.dimension", json!({"entities": [line3d, planar], "value": "60 deg"}));
+    assert_eq!(dim["type"], "angle", "{dim}");
+    let p_end = solved_fit(&s, sketch, &line3d, 1);
+    let dir = (p_end - Vec3::ZERO).normalized().unwrap();
+    let angle = dir.cross(Vec3::X).len().atan2(dir.dot(Vec3::X));
+    assert!((angle - 60f64.to_radians()).abs() < 1e-6, "got {} deg", angle.to_degrees());
+    let param = dim["param"].as_str().unwrap().to_string();
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "30 deg"}));
+    let moved = solved_fit(&s, sketch, &line3d, 1);
+    let dir2 = (moved - Vec3::ZERO).normalized().unwrap();
+    let angle2 = dir2.cross(Vec3::X).len().atan2(dir2.dot(Vec3::X));
+    assert!((angle2 - 30f64.to_radians()).abs() < 1e-6, "got {} deg", angle2.to_degrees());
+}

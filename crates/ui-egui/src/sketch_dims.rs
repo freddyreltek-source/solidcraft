@@ -36,7 +36,7 @@ pub struct DimBox {
 }
 
 impl DimBox {
-    fn new(label: &'static str, kind: ValueKind) -> DimBox {
+    pub(crate) fn new(label: &'static str, kind: ValueKind) -> DimBox {
         DimBox { label, kind, value: String::new(), locked: false }
     }
 }
@@ -826,6 +826,131 @@ pub fn restore_box_focus(app: &SolveApp, ctx: &egui::Context) {
     }
 }
 
+struct DimBoxDraw {
+    index: usize,
+    pos: Pos2,
+    focus: bool,
+    allow_complete: bool,
+    refocus: egui::Id,
+}
+
+struct DimBoxOutcome {
+    any_focused: bool,
+    completed: bool,
+    changed: bool,
+}
+
+fn box_layout<'a>(app: &'a SolveApp, ui: &egui::Ui, tk: &Tokens) -> (Option<Room<'a>>, egui::Frame) {
+    let field_frame = Container::popup_frame(ui.style()).inner_margin(egui::Margin::symmetric(tk.space_3 as i8, 1));
+    let layout = app.viewport.layout.as_ref();
+    let view =
+        layout.map(|l| l.drawable).filter(|r| r.is_finite() && r.is_positive()).map(|view| Room::new(view, layout.and_then(|l| l.usable.as_ref())));
+    (view, field_frame)
+}
+
+fn box_size(ui: &egui::Ui, tk: &Tokens, field_frame: &egui::Frame, value: &str) -> egui::Vec2 {
+    crate::ui_kit::placement_field_content_size(ui, value) + vec2(2.0 * tk.form_inset, 0.0) + field_frame.total_margin().sum()
+}
+
+fn pop_refocus(ui: &egui::Ui) -> egui::Id {
+    let refocus = egui::Id::unique("sc_dim_refocus");
+    if let Some(id) = ui.ctx().data_mut(|d| d.remove_temp::<Option<egui::Id>>(refocus)).flatten() {
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+    }
+    refocus
+}
+
+fn draw_dim_box(ui: &egui::Ui, tk: &Tokens, field_frame: &egui::Frame, b: &mut DimBox, mut text: String, draw: DimBoxDraw) -> DimBoxOutcome {
+    let id = box_id(draw.index);
+    let has_focus = ui.ctx().memory(|m| m.has_focus(id));
+    // A key that moves the caret (Left, Right, Home, End) in a box that follows the cursor
+    // keeps its value where it is, so the caret can move into it and the user can add to
+    // it (`50.00` then `-5`); otherwise the next frame selects the whole text again and
+    // typing replaces it (#20607).
+    if has_focus
+        && !b.locked
+        && !b.value.is_empty()
+        && ui.input(|input| {
+            [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::Home, egui::Key::End].into_iter().any(|key| input.key_pressed(key))
+        })
+    {
+        b.locked = true;
+    }
+    // While a box follows the cursor its whole text is selected, so typing replaces it.
+    if (has_focus || draw.focus) && !b.locked {
+        let mut s = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        let n = text.chars().count();
+        s.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+        s.store(ui.ctx(), id);
+    }
+    let mut out = DimBoxOutcome { any_focused: false, completed: false, changed: false };
+    // Background: under Preferences and Report a bug (#9016), like canvas value boxes.
+    Container::new(ui.ctx(), Surface::Canvas)
+        .area(egui::Id::unique(("sc_dim_area", draw.index)))
+        .fixed_pos(draw.pos)
+        .order(egui::Order::Background)
+        .show(ui.ctx(), |ui| {
+            let fill = if b.locked { tk.accent_soft } else { tk.panel };
+            Container::show_backing(ui, field_frame.fill(fill), |ui| {
+                let r = crate::ui_kit::placement_field(ui, id, &mut text, b.label);
+                let completed = draw.allow_complete && crate::params_dialog::complete(ui, &r, &mut text);
+                out.completed = completed;
+                out.changed = r.changed() || completed;
+                if out.changed {
+                    // The ∞ is a placeholder: what the user typed is the whole value, and a
+                    // cleared box is the infinite length again (#17052).
+                    b.value = text.replace(INFINITE, "");
+                    b.locked = true;
+                }
+                if draw.focus {
+                    r.request_focus();
+                }
+                // `Response::has_focus` is false while the window is not the focused one, which
+                // would drop a script's Enter (`ui.key`) sent from another window.
+                out.any_focused = ui.memory(|m| m.has_focus(r.id)) || r.has_focus() || r.lost_focus() || draw.focus;
+                if (has_focus || draw.focus) && ui.is_sizing_pass() {
+                    ui.ctx().data_mut(|d| d.insert_temp(draw.refocus, Some(id)));
+                }
+            });
+        });
+    out
+}
+
+/// What a click or Enter in the 3D line Length box places: shown alongside the active 3D segment.
+fn show_line_3d(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) {
+    if t.dims.len() != 1 || t.dims[0].label != "Length" {
+        t.dim_history.clear();
+        t.dims = vec![DimBox::new("Length", ValueKind::Length)];
+        t.dims_stage = 1;
+        t.dims_focus = true;
+    }
+    let Some((start, end)) = crate::sketch3d::line_segment_end(app, t) else { return };
+    if !t.dims[0].locked {
+        t.dims[0].value = fmt(app, "Length", ValueKind::Length, start.dist(end));
+    }
+    let tk = Tokens::get();
+    let (view, field_frame) = box_layout(app, ui, &tk);
+    let size = box_size(ui, &tk, &field_frame, &t.dims[0].value);
+    let s0 = proj.to_screen(start);
+    let s1 = proj.to_screen(end);
+    let pos = match (s0, s1) {
+        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => {
+            line_inputs_off_pointer([a, b], &[size], view, tk.space_8, ui.ctx().pointer_latest_pos())[0]
+        }
+        (_, Some(b)) | (Some(b), _) if b.is_finite() => in_view(b + vec2(12.0, -28.0), view, ui.ctx().pointer_latest_pos()),
+        _ => return,
+    };
+    let focus = std::mem::take(&mut t.dims_focus);
+    let refocus = pop_refocus(ui);
+    let text = t.dims[0].value.clone();
+    let out = draw_dim_box(ui, &tk, &field_frame, &mut t.dims[0], text, DimBoxDraw { index: 0, pos, focus, allow_complete: true, refocus });
+    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let other_focused = ui.ctx().memory(|m| m.focused().is_some_and(|f| f != box_id(0)));
+    if enter && !out.completed && (out.any_focused || !other_focused) {
+        crate::sketch3d::commit_line_segment(app, t);
+    }
+}
+
 /// Draw the boxes of the active tool next to what they measure. Enter places the point.
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
     // Esc in a box ends the shape (the box had the keyboard, so the shortcut didn't see it).
@@ -834,6 +959,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
     if in_box && !app.esc_handled && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.esc_handled = true;
         crate::tools::finish(app);
+        return;
+    }
+    if crate::sketch3d::active_line_anchor(app).is_some() {
+        let Some(mut t) = app.tool.take() else { return };
+        show_line_3d(app, ui, proj, &mut t);
+        app.tool = Some(t);
         return;
     }
     let Some(mut t) = app.tool.take() else { return };
@@ -960,16 +1091,10 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
     }
     // A box shown for the first time is laid out once unseen, and loses the keyboard it was just
     // given there (a digit that turns grey coordinates into boxes, #15618): give it back now.
-    let refocus = egui::Id::unique("sc_dim_refocus");
-    if let Some(id) = ui.ctx().data_mut(|d| d.remove_temp::<Option<egui::Id>>(refocus)).flatten() {
-        ui.ctx().memory_mut(|m| m.request_focus(id));
-    }
+    let refocus = pop_refocus(ui);
     let mut completed = false;
     let mut any_focused = false;
-    let layout = app.viewport.layout.as_ref();
-    let view =
-        layout.map(|l| l.drawable).filter(|r| r.is_finite() && r.is_positive()).map(|view| Room::new(view, layout.and_then(|l| l.usable.as_ref())));
-    let field_frame = Container::popup_frame(ui.style()).inner_margin(egui::Margin::symmetric(tk.space_3 as i8, 1));
+    let (view, field_frame) = box_layout(app, ui, &tk);
     let construction = solidcraft_engine::cmd::construction_line_mode(t.cmd).is_some();
     // A construction line's untyped length is infinite, unless it is a segment drawn to the
     // pointer (#15066).
@@ -987,11 +1112,7 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
             };
         }
     }
-    let sizes: Vec<_> = t
-        .dims
-        .iter()
-        .map(|b| crate::ui_kit::placement_field_content_size(ui, &b.value) + vec2(2.0 * tk.form_inset, 0.0) + field_frame.total_margin().sum())
-        .collect();
+    let sizes: Vec<_> = t.dims.iter().map(|b| box_size(ui, &tk, &field_frame, &b.value)).collect();
     // Rectangle dimensions belong to their edges, not to the pointer. Keep them near
     // those anchors when a border or panel leaves no room at the preferred position.
     let rectangle_positions = if matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded") {
@@ -1080,9 +1201,7 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                 match t.dims.iter().position(|b| b.label == label) {
                     Some(i) => {
                         coord_pos[i] = Some(egui::pos2(x, start.y));
-                        let size = crate::ui_kit::placement_field_content_size(ui, &t.dims[i].value)
-                            + vec2(2.0 * tk.form_inset, 0.0)
-                            + field_frame.total_margin().sum();
+                        let size = box_size(ui, &tk, &field_frame, &t.dims[i].value);
                         x += size.x + tk.space_2;
                     }
                     None => {
@@ -1105,34 +1224,9 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
         }
         let Some((_, at)) = lv.get(i).copied() else { continue };
         let Some(sp) = proj.to_screen(plane.to_world(at)) else { continue };
-        let id = egui::Id::unique(("sc_dim", i));
-        let has_focus = ui.ctx().memory(|m| m.has_focus(id));
         // What the box shows: the expression the user typed, or the ∞ of an untouched
         // construction line's Length. The ∞ is a placeholder, not a value in the box (#17052).
-        let mut text = b.value.clone();
-        if construction && b.label == "Length" && text.is_empty() {
-            text = INFINITE.to_owned();
-        }
-        // A key that moves the caret (Left, Right, Home, End) in a box that follows the cursor
-        // keeps its value where it is, so the caret can move into it and the user can add to
-        // it (`50.00` then `-5`); otherwise the next frame selects the whole text again and
-        // typing replaces it (#20607).
-        if has_focus
-            && !b.locked
-            && !b.value.is_empty()
-            && ui.input(|input| {
-                [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::Home, egui::Key::End].into_iter().any(|key| input.key_pressed(key))
-            })
-        {
-            b.locked = true;
-        }
-        // While a box follows the cursor its whole text is selected, so typing replaces it.
-        if (has_focus || (focus && i == 0)) && !b.locked {
-            let mut s = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-            let n = text.chars().count();
-            s.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
-            s.store(ui.ctx(), id);
-        }
+        let text = if construction && b.label == "Length" && b.value.is_empty() { INFINITE.to_owned() } else { b.value.clone() };
         let pos = coord_pos[i].unwrap_or_else(|| {
             line_positions
                 .as_ref()
@@ -1142,38 +1236,15 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                 .or(apart.get(i).copied().flatten())
                 .unwrap_or_else(|| in_view(sp + vec2(-34.0, -11.0), view, ui.ctx().pointer_latest_pos()))
         });
-        // Background: under Preferences and Report a bug (#9016), like canvas value boxes.
-        Container::new(ui.ctx(), Surface::Canvas).area(egui::Id::unique(("sc_dim_area", i))).fixed_pos(pos).order(egui::Order::Background).show(
-            ui.ctx(),
-            |ui| {
-                let fill = if b.locked { tk.accent_soft } else { tk.panel };
-                Container::show_backing(ui, field_frame.fill(fill), |ui| {
-                    let r = crate::ui_kit::placement_field(ui, id, &mut text, b.label);
-                    // A completion gets first use of forward Tab. Shift+Tab always moves back;
-                    // the box reached by egui's generic traversal must not complete its text.
-                    let changed = (source.is_none() || (source == Some(i) && tab != Some(true))) && crate::params_dialog::complete(ui, &r, &mut text);
-                    completed |= changed && source == Some(i);
-                    if r.changed() || changed {
-                        // The ∞ is a placeholder: what the user typed is the whole value, and a
-                        // cleared box is the infinite length again (#17052).
-                        b.value = text.replace(INFINITE, "");
-                        b.locked = true;
-                        if matches!(b.label, "Width" | "Height") && crate::tool_modifiers::square_rectangle() {
-                            t.square = true;
-                        }
-                    }
-                    if focus && i == 0 {
-                        r.request_focus();
-                    }
-                    // `Response::has_focus` is false while the window is not the focused one, which
-                    // would drop a script's Enter (`ui.key`) sent from another window.
-                    any_focused |= ui.memory(|m| m.has_focus(r.id)) || r.has_focus() || r.lost_focus() || focus;
-                    if has_focus && ui.is_sizing_pass() {
-                        ui.ctx().data_mut(|d| d.insert_temp(refocus, Some(id)));
-                    }
-                });
-            },
-        );
+        // A completion gets first use of forward Tab. Shift+Tab always moves back;
+        // the box reached by egui's generic traversal must not complete its text.
+        let allow_complete = source.is_none() || (source == Some(i) && tab != Some(true));
+        let out = draw_dim_box(ui, &tk, &field_frame, b, text, DimBoxDraw { index: i, pos, focus: focus && i == 0, allow_complete, refocus });
+        completed |= out.completed && source == Some(i);
+        if out.changed && matches!(b.label, "Width" | "Height") && crate::tool_modifiers::square_rectangle() {
+            t.square = true;
+        }
+        any_focused |= out.any_focused;
     }
     if let Some(source) = source
         && !completed

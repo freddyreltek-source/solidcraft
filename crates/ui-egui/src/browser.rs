@@ -3317,6 +3317,12 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel) {
     {
         return;
     }
+    if let Sel::Plane { name } = &x
+        && app.dialog.is_none()
+        && crate::tools::pick_plane_from_browser(app, name)
+    {
+        return;
+    }
     let hit = match &x {
         Sel::Plane { name } => crate::viewport::Hit::Plane { name: name.clone(), point: solidcore_record::Vec3::ZERO },
         Sel::Axis { name } => crate::viewport::Hit::Axis { name: name.clone() },

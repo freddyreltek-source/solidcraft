@@ -7,9 +7,9 @@
 //! `draw`) needs nothing else to take part. `locate` needs nothing per creator: it works on the
 //! points any creator reports, along the directions of an [`OriginFrame`].
 //!
-//! 3D sketches: their curves (`sketch.line3d`…) take no constraints yet. Once they do, a 3D
-//! creator joins [`dimension_roles`] with its roles and entities, and `locate` gets a frame with a
-//! Z direction; the UI routes the 3D tools through `tools::draw`, which asks `dimension_roles`.
+//! 3D sketches: `sketch.line3d` joins via [`typed_roles`] so typing a length creates the
+//! segment and its driving 3D `Distance` dimension in one command; full 3D auto-dimensioning and
+//! origin location will join [`dimension_roles`] when 3D `OriginFrame` constraints are ready.
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
 use solidcraft_doc::expr::{Kind, definition};
@@ -46,9 +46,14 @@ pub fn dimension_roles(creator: &str) -> Option<&'static [&'static str]> {
 }
 
 /// The sizes of a creator that takes typed values only: never placed as drawn or located, so a
-/// plain click draws what it did before. The 3-Point Arc's Radius and Sweep boxes (#20719).
+/// plain click draws what it did before. Includes the 3-Point Arc's Radius/Sweep boxes (#20719)
+/// and `sketch.line3d` typed lengths.
 fn typed_roles(creator: &str) -> Option<&'static [&'static str]> {
-    (creator == "sketch.arc.three_point").then_some(&["radius", "sweep"][..])
+    match creator {
+        "sketch.arc.three_point" => Some(&["radius", "sweep"]),
+        "sketch.line3d" => Some(&["length"]),
+        _ => None,
+    }
 }
 
 /// Roles that measure the same size two ways: a shape takes one of each pair. Only the edge
@@ -161,6 +166,9 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             params["infer"] = json!(false);
         }
     }
+    if create == "sketch.line3d" && !dimensions.is_empty() && params.get("points").and_then(Value::as_array).is_none_or(|points| points.len() != 2) {
+        return Err(bad(cmd, "dimensioned 3D line creation needs exactly two points"));
+    }
     let mut scratch = s.scratch();
     let out = scratch.execute(create, &params)?;
     let curves = out.get("curves").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -171,7 +179,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     let mut defined: Vec<String> = Vec::new();
     for (role, value) in wanted(roles, dimensions, as_drawn) {
         let (entities, ty) = match (create, role) {
-            ("sketch.line" | "sketch.line.midpoint", "length") => (vec![curve(0)?], "length"),
+            ("sketch.line" | "sketch.line.midpoint" | "sketch.line3d", "length") => (vec![curve(0)?], "length"),
             ("sketch.line" | "sketch.line.midpoint", "angle") => (vec![curve(0)?], "angle"),
             // A rounded rectangle's sides stop at the arcs: its size is between opposite sides.
             ("sketch.rectangle.rounded", "width" | "height") => {

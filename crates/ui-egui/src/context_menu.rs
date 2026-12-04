@@ -2255,7 +2255,10 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             Sel::SketchConstraint { id } => Some(id.clone()),
             _ => None,
         })
-        .filter(|id| ss.sketch.constraints.iter().any(|c| &c.id == id && c.kind.value().is_some()))
+        .filter(|id| {
+            ss.sketch.constraints.iter().any(|c| &c.id == id && c.kind.value().is_some())
+                || ss.sketch.wire_constraints.iter().any(|c| &c.id == id && c.kind.is_dimension())
+        })
         .collect();
     let mut v = Vec::new();
     if curves.is_empty() && points.is_empty() {

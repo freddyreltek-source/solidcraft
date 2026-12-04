@@ -735,7 +735,7 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
 /// Whether a ref names 3D sketch geometry: a 3D point, a drawn or included 3D curve, or an
 /// included curve's end.
 fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
-    sk.wire_point(r).is_some() || sk.wire_index(r).is_some() || r.rsplit_once('.').is_some_and(|(id, _)| sk.wire_index(id).is_some())
+    sk.is_3d_ref(r)
 }
 
 /// The plane a 3D constraint of sketch `id` is held to, from a command's value (#10616): an
@@ -1179,8 +1179,13 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
                 WireConstraintKind::AxisDistance { a, b, axis, reversed: false, value: 0.0 }
             }
             (_, Some((a, b)), None) if matches!(ty.as_str(), "auto" | "distance" | "length") => WireConstraintKind::Distance { a, b, value: 0.0 },
-            ([a, b], None, None) if matches!(ty.as_str(), "auto" | "angle") && sk.is_drawn_line(a) && sk.is_drawn_line(b) => {
-                sk.angle_kind(a, b).ok_or_else(|| bad(cmd, "an angle needs two drawn 3D lines"))?
+            ([a, b], None, None)
+                if matches!(ty.as_str(), "auto" | "angle")
+                    && (sk.is_drawn_line(a) || sk.is_drawn_line(b))
+                    && sk.is_line_operand(a)
+                    && sk.is_line_operand(b) =>
+            {
+                sk.angle_kind(a, b).ok_or_else(|| bad(cmd, "an angle needs two different lines, at least one a drawn 3D line"))?
             }
             ([arc], None, None) if matches!(ty.as_str(), "auto" | "radius") => WireConstraintKind::Radius { arc: arc.clone(), value: 0.0 },
             _ => {

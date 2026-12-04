@@ -1068,3 +1068,300 @@ fn a_3d_line_and_an_axis_selected_for_tangent_start_the_tool() {
     let state = crate::open_meshing::session_world(&h.app.session);
     assert!(state.sketch(sketch).unwrap().sketch.wire_constraints.is_empty());
 }
+
+fn wire_by_id(h: &crate::scenario::Harness, sketch: u64, id: &str) -> solidcraft_engine::sketch::Wire {
+    let state = h.app.session.world_state().unwrap();
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    sk.wires[sk.wire_index(id).unwrap()].clone()
+}
+
+fn rendered_texts(h: &crate::scenario::Harness) -> Vec<String> {
+    let mut texts = Vec::new();
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(t) = shape {
+                texts.push(t.galley.text().to_string());
+            }
+        });
+    }
+    texts
+}
+
+#[test]
+fn pressing_d_in_3d_sketch_places_driving_segment_length_with_live_preview_and_drag_edit() {
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::sketch::WireConstraintKind;
+
+    let (mut h, sketch) = box_and_3d_sketch("Dim3dSeg");
+    let line = h.app.run("sketch.line3d", json!({"points": [[0, 0, 10], [10, 0, 10]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.constraint.fix", json!({"entities": [format!("{line}.start")]})).unwrap();
+    h.call("ui.view", json!({"view": "fit"}));
+    h.frames(3);
+    h.app.status = None;
+    h.frames(2);
+
+    // Pressing D starts Sketch Dimension, clicking the 3D line starts a 3D live editor.
+    h.step(&json!({"key": "D"})).unwrap();
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.dimension"), "D starts Sketch Dimension: {:?}", h.app.status);
+    h.step(&json!({"click": {"world": [5, 0, 10]}})).unwrap();
+    assert!(crate::dim_view::editing(), "clicking a 3D segment opens the inline dimension editor: {:?}", h.app.status);
+    assert_eq!(crate::dim_view::live(), Some(false));
+    assert!(crate::dim_view::dimension_is_3d(&h.app, std::slice::from_ref(&line)));
+
+    // Typing updates the live 3D wireframe preview dynamically before pressing Enter.
+    h.step(&json!({"text": "25"})).unwrap();
+    h.frames(3);
+    let preview = crate::dim_view::preview_world(&h.app).expect("live typing builds a 3D preview");
+    let pv_sk = &preview.sketch(sketch).unwrap().sketch;
+    let pv_wire = &pv_sk.wires[pv_sk.wire_index(&line).unwrap()];
+    assert!(pv_wire.fit[0].dist(Vec3::new(0.0, 0.0, 10.0)) < 1e-6);
+    assert!(pv_wire.fit[1].dist(Vec3::new(25.0, 0.0, 10.0)) < 1e-6, "preview moved end: {:?}", pv_wire.fit);
+    assert!(rendered_texts(&h).iter().any(|t| t == "25.00 mm"), "live 3D label shown: {:?}", rendered_texts(&h));
+
+    // Enter commits the driving Distance dimension and updates the solved model state.
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!(wire_by_id(&h, sketch, &line).fit[1].dist(Vec3::new(25.0, 0.0, 10.0)) < 1e-6);
+    let (cid, param) = {
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        let c = sk
+            .wire_constraints
+            .iter()
+            .find(|c| matches!(&c.kind, WireConstraintKind::Distance { .. }) && !c.driven)
+            .expect("driving 3D Distance constraint stored");
+        (c.id.clone(), c.param.clone().expect("dimension parameter"))
+    };
+
+    // Dragging the placed 3D dimension label updates its transient screen placement.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    let before = crate::dim_view::text_at(&param).expect("3D dimension label is drawn");
+    h.step(&json!({"drag": [[before.x, before.y], [before.x + 28.0, before.y - 24.0]], "steps": 6})).unwrap();
+    h.frames(2);
+    let after = crate::dim_view::text_at(&param).expect("dragged 3D dimension label remains drawn");
+    assert!(before.distance(after) > 10.0, "label moved from {before:?} to {after:?}");
+
+    // Double-clicking the 3D dimension label re-opens it for inline editing.
+    h.step(&json!({"click": [after.x, after.y], "double": true})).unwrap();
+    assert!(crate::dim_view::editing(), "double-clicking 3D label opens editor: {:?}", h.app.status);
+    h.step(&json!({"text": "32"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!(wire_by_id(&h, sketch, &line).fit[1].dist(Vec3::new(32.0, 0.0, 10.0)) < 1e-6);
+
+    // Context menu offers Toggle Driven Dimension for the selected 3D wire constraint.
+    h.app.session.selection = vec![Sel::SketchConstraint { id: cid.clone() }];
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let toggle = menu.iter().find(|item| item.id == "sketch.toggle_driven").expect("3D dimension offers Toggle Driven Dimension");
+    crate::context_menu::run_item(&mut h.app, toggle, egui::pos2(0.0, 0.0));
+    h.frames(2);
+    assert!(
+        h.app.session.world_state().unwrap().sketch(sketch).unwrap().sketch.wire_constraints.iter().find(|c| c.id == cid).unwrap().driven,
+        "dimension became driven"
+    );
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let toggle_back = menu.iter().find(|item| item.id == "sketch.toggle_driven").expect("driven 3D dimension toggles back");
+    crate::context_menu::run_item(&mut h.app, toggle_back, egui::pos2(0.0, 0.0));
+    h.frames(2);
+    assert!(
+        !h.app.session.world_state().unwrap().sketch(sketch).unwrap().sketch.wire_constraints.iter().find(|c| c.id == cid).unwrap().driven,
+        "dimension became driving again"
+    );
+}
+
+#[test]
+fn pressing_d_in_3d_sketch_places_angle_point_distance_and_point_to_plane_dimensions() {
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::sketch::WireConstraintKind;
+
+    let (mut h, sketch) = box_and_3d_sketch("Dim3dKinds");
+    // Leave Origin in Automatic visibility so Dimension reveals origin planes when picking 3D plane targets.
+    h.app.session.visibility.origin_hidden = None;
+    let a = h.app.run("sketch.line3d", json!({"points": [[0, 0, 10], [12, 0, 10]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    let b = h.app.run("sketch.line3d", json!({"points": [[0, 0, 10], [10, 0, 20]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.constraint.fix", json!({"entities": [format!("{a}.start"), format!("{a}.end"), format!("{b}.start")]})).unwrap();
+    let p2d = h.app.run("sketch.point", json!({"point": [0, 12]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.app.run("sketch.constraint.fix", json!({"entities": [p2d]})).unwrap();
+    let p3d = h.app.run("sketch.point3d", json!({"point": [0, 12, 16]})).unwrap()["point"].as_str().unwrap().to_string();
+    let p_origin = h.app.run("sketch.point3d", json!({"point": [-8, -6, 12]})).unwrap()["point"].as_str().unwrap().to_string();
+    let p_face = h.app.run("sketch.point3d", json!({"point": [24, 5, 20]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "fit"}));
+    h.frames(3);
+    h.app.status = None;
+
+    // 1. Angle between two 3D segments: click a then click b, type "60 deg" -> b rotates to 60 deg.
+    h.step(&json!({"key": "D"})).unwrap();
+    h.step(&json!({"click": {"world": [6, 0, 10]}})).unwrap();
+    h.step(&json!({"click": {"world": [5, 0, 15]}})).unwrap();
+    assert!(crate::dim_view::editing(), "angle between two 3D lines opens editor: {:?}", h.app.status);
+    h.step(&json!({"text": "60 deg"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    let dir_a = wire_direction(&h, sketch, &a);
+    let dir_b = wire_direction(&h, sketch, &b);
+    let dot = (dir_a.x * dir_b.x + dir_a.y * dir_b.y + dir_a.z * dir_b.z).clamp(-1.0, 1.0);
+    assert!((dot.acos() - 60f64.to_radians()).abs() < 1e-6, "got {} deg", dot.acos().to_degrees());
+
+    // 2. Point-to-point distance (3D wire point to 2D sketch point): live typing updates 3D point.
+    h.step(&json!({"click": {"world": [0, 12, 16]}})).unwrap();
+    h.step(&json!({"click": {"world": [0, 12, 0]}})).unwrap();
+    assert!(crate::dim_view::editing(), "3D point to 2D point opens editor: {:?}", h.app.status);
+    h.step(&json!({"text": "22"})).unwrap();
+    h.frames(3);
+    let pv = crate::dim_view::preview_world(&h.app).expect("point-to-point preview");
+    let pv_p3d = pv.sketch(sketch).unwrap().sketch.wires.iter().find(|w| w.id == p3d).unwrap().fit[0];
+    assert!((pv_p3d.dist(Vec3::new(0.0, 12.0, 0.0)) - 22.0).abs() < 1e-6, "{pv_p3d:?}");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!((wire_by_id(&h, sketch, &p3d).fit[0].dist(Vec3::new(0.0, 12.0, 0.0)) - 22.0).abs() < 1e-6);
+
+    // 3. Point-to-plane distance (3D point to revealed XY origin plane): typing height updates Z.
+    h.step(&json!({"click": {"world": [-8, -6, 12]}})).unwrap();
+    assert!(h.app.dimension_picks_3d_plane(), "origin plane becomes pickable after 1st 3D pick");
+    h.step(&json!({"click": {"plane": "XY"}})).unwrap();
+    assert!(crate::dim_view::editing(), "3D point to XY plane opens editor: {:?}", h.app.status);
+    h.step(&json!({"text": "19"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!((wire_by_id(&h, sketch, &p_origin).fit[0].z - 19.0).abs() < 1e-6, "{:?}", wire_by_id(&h, sketch, &p_origin).fit);
+
+    // 4. Point-to-plane distance (3D point to planar body face at z=10): typing 7 sets z=17.
+    h.step(&json!({"click": {"world": [24, 5, 20]}})).unwrap();
+    h.step(&json!({"click": {"world": [15, 5, 10]}})).unwrap();
+    assert!(crate::dim_view::editing(), "3D point to planar body face opens editor: {:?}", h.app.status);
+    h.step(&json!({"text": "7"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!((wire_by_id(&h, sketch, &p_face).fit[0].z - 17.0).abs() < 1e-6, "{:?}", wire_by_id(&h, sketch, &p_face).fit);
+
+    // 5. Preselected [3D point, origin plane] + D seeds placement, then click opens editor and Enter finishes.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let p_pre = h.app.run("sketch.point3d", json!({"point": [5, -6, 8]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.app.session.selection = vec![Sel::SketchPoint { id: format!("{sketch}:{p_pre}:0") }, Sel::Plane { name: "XZ".into() }];
+    h.step(&json!({"key": "D"})).unwrap();
+    assert!(
+        h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.dimension" && t.preselected && t.picks == vec![p_pre.clone(), "XZ".into()]),
+        "preselected [3D point, plane] + D seeds Dimension picks: {:?}",
+        h.app.tool.as_ref().map(|t| (t.cmd, t.preselected, &t.picks))
+    );
+    let place = h.app.viewport.layout.as_ref().map(|l| l.drawable).or(h.app.viewport.rect).unwrap();
+    h.step(&json!({"click": [place.left() + 30.0, place.top() + 30.0]})).unwrap();
+    assert!(crate::dim_view::editing(), "clicking to place preselected [3D point, plane] opens editor: {:?}", h.app.status);
+    h.step(&json!({"text": "11"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.tool.is_none(), "preselected dimension ends tool on commit");
+    let state = h.app.session.world_state().unwrap();
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(sk.wire_constraints.iter().any(|c| matches!(c.kind, WireConstraintKind::PlaneDistance { .. })));
+    assert!((wire_by_id(&h, sketch, &p_pre).fit[0].y + 11.0).abs() < 1e-6, "{:?}", wire_by_id(&h, sketch, &p_pre).fit);
+}
+
+#[test]
+fn tab_cycles_3d_line_triad_planes_and_typed_length_creates_driving_dimension() {
+    use solidcraft_engine::sketch::WireConstraintKind;
+
+    // Viewport check at 1280x720 and narrow 800x600: triad and Length box work cleanly.
+    for [width, height] in [[1280, 720], [800, 600]] {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width": width, "height": height}));
+        h.app.set_origin_shown(false);
+        h.app.start("sketch.create3d");
+        h.frames(2);
+        h.app.status = None;
+        h.frames(2);
+        let sketch = h.app.session.active_sketch.unwrap();
+        assert_eq!(crate::sketch3d::active_triad_plane(), crate::sketch3d::TriadPlane::Xy);
+
+        // Anchor start of 3D line at origin, then cycle Tab -> YZ -> XZ -> Shift+Tab -> YZ.
+        h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
+        let box_id = crate::sketch_dims::box_id(0);
+        h.step(&json!({"key": "Tab"})).unwrap();
+        assert_eq!(crate::sketch3d::active_triad_plane(), crate::sketch3d::TriadPlane::Yz);
+        assert!(h.ctx.memory(|m| m.focused()).is_none_or(|id| id == box_id), "{width}x{height}: Tab must not leak focus");
+        assert_eq!(crate::scenario::count_of("sketch3d:triad_plane"), Some(1.0));
+
+        // Move off-axis in view while YZ triad is active: intersection point stays on local X = 0.
+        let rect = h.app.viewport.rect.unwrap();
+        let probe = rect.center() + egui::vec2(55.0, -45.0);
+        h.step(&json!({"move": [probe.x, probe.y]})).unwrap();
+        let proj = crate::viewport::projection(&h.app, rect);
+        let (pt_yz, label_yz) = crate::sketch3d::point_at(&h.app, &proj, probe).unwrap();
+        assert_eq!(label_yz, "YZ");
+        assert!(pt_yz.x.abs() < 1e-6 && (pt_yz.y.abs() > 0.1 || pt_yz.z.abs() > 0.1), "{pt_yz:?}");
+
+        h.step(&json!({"key": "Tab"})).unwrap();
+        assert_eq!(crate::sketch3d::active_triad_plane(), crate::sketch3d::TriadPlane::Xz);
+        let (pt_xz, label_xz) = crate::sketch3d::point_at(&h.app, &proj, probe).unwrap();
+        assert_eq!(label_xz, "XZ");
+        assert!(pt_xz.y.abs() < 1e-6 && (pt_xz.x.abs() > 0.1 || pt_xz.z.abs() > 0.1), "{pt_xz:?}");
+
+        h.step(&json!({"key": "Tab", "shift": true})).unwrap();
+        assert_eq!(crate::sketch3d::active_triad_plane(), crate::sketch3d::TriadPlane::Yz);
+
+        // Type direct parameter definition and press Enter: creates segment + driving 3D Distance.
+        let expr = if width == 1280 { "arm = 25" } else { "25" };
+        h.step(&json!({"text": expr})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        assert_eq!(sk.wires.len(), 1, "{width}x{height}: one 3D segment placed: {:?}", h.app.status);
+        let w = &sk.wires[0];
+        assert!((w.fit[0].dist(w.fit[1]) - 25.0).abs() < 1e-6, "length={}", w.fit[0].dist(w.fit[1]));
+        assert!(w.fit[1].x.abs() < 1e-6, "end stays in YZ triad plane: {:?}", w.fit[1]);
+        assert!(sk.wire_constraints.iter().any(|c| matches!(c.kind, WireConstraintKind::Distance { .. }) && !c.driven));
+        if width == 1280 {
+            h.app.run("sketch.constraint.fix", json!({"entities": [format!("{}.start", w.id)]})).unwrap();
+            h.app.run("parameters.change", json!({"name": "arm", "expression": "40 mm"})).unwrap();
+            let grown = wire_by_id(&h, sketch, &w.id);
+            assert!((grown.fit[0].dist(grown.fit[1]) - 40.0).abs() < 1e-6, "{:?}", grown.fit);
+        }
+    }
+
+    // Rotated component occurrence: Tab triad planes follow ss.plane's local axes rather than world axes.
+    let mut h = crate::scenario::Harness::new();
+    let comp = h.app.run("component.create", json!({"name": "Part"})).unwrap()["component"].as_u64().unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    let second = h.app.run("occurrence.copy", json!({"component": comp})).unwrap()["occurrence"].as_u64().unwrap();
+    // (x, y, z) -> (20 - y, 30 + x, 40 + z): local X points along +Y, local Y along -X, local Z along +Z.
+    h.app
+        .run("occurrence.move", json!({"occurrence": second, "translate": [20, 30, 40], "axis": [0, 0, 1], "angle": "90 deg", "capture": true}))
+        .unwrap();
+    h.app.run("component.activate", json!({"component": comp, "occurrence": second})).unwrap();
+    h.app.run("browser.visibility", json!({"paths": [[first]], "visible": false})).unwrap();
+    h.app.set_origin_shown(false);
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY", "name": "Comp3d"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    h.call("ui.view", json!({"view": "home"}));
+    h.call("ui.camera", json!({"target": [20, 30, 40], "distance": 80}));
+    h.frames(3);
+    h.app.start("sketch.line");
+    h.frames(2);
+    h.app.status = None;
+    h.step(&json!({"click": {"world": [20, 30, 40]}})).unwrap();
+    h.step(&json!({"key": "Tab"})).unwrap();
+    assert_eq!(crate::sketch3d::active_triad_plane(), crate::sketch3d::TriadPlane::Yz);
+    let rect = h.app.viewport.rect.unwrap();
+    let probe = rect.center() + egui::vec2(50.0, -40.0);
+    h.step(&json!({"move": [probe.x, probe.y]})).unwrap();
+    let proj = crate::viewport::projection(&h.app, rect);
+    let (pt_local_yz, label) = crate::sketch3d::point_at(&h.app, &proj, probe).unwrap();
+    assert_eq!(label, "YZ");
+    // Component's local X axis is world +Y: local YZ plane through [20, 30, 40] holds world Y = 30.
+    assert!((pt_local_yz.y - 30.0).abs() < 1e-6, "local YZ plane must keep world Y=30, got {pt_local_yz:?}");
+    h.step(&json!({"text": "18"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let state = h.app.session.world_state().unwrap();
+    let w = &state.sketch(sketch).unwrap().sketch.wires[0];
+    assert!((w.fit[0].dist(w.fit[1]) - 18.0).abs() < 1e-6);
+    assert!((w.fit[1].y - 30.0).abs() < 1e-6, "segment stays on local YZ plane: {:?}", w.fit);
+}

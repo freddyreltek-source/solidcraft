@@ -23,8 +23,10 @@ use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
 use solidcore_record::Vec2;
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::{Plane, Vec3 as RecVec3};
 use solidcraft_engine::sketch::{
-    ConstraintKind, DimFrame, chain_centres, default_text, default_text_offset, dim_frame_at, dim_layout_reaching, dim_reach,
+    ConstraintKind, DimFrame, WireConstraint, WireConstraintKind, WireDimFrame, chain_centres, default_text, default_text_offset, dim_frame_at,
+    dim_layout_reaching, dim_reach, encode_text, wire_dim_frame as sketch_wire_dim_frame,
 };
 
 use crate::SolveApp;
@@ -42,8 +44,10 @@ struct Drawn {
     driven: Option<String>,
     text: Rect,
     segs: Vec<[Pos2; 2]>,
-    /// Text centre in sketch coordinates.
+    /// Text centre in sketch coordinates (or dim-plane coordinates for 3D).
     at: Vec2,
+    /// When drawn from a 3D `WireConstraint`: `(sketch_id, dim_plane, frame)` for label dragging.
+    wire: Option<(u64, Plane, DimFrame)>,
 }
 
 /// The inline value editor: parameter, expression, where it sits, first frame.
@@ -156,8 +160,12 @@ struct DimensionDraft {
     path: Option<Vec<u64>>,
     pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
     entities: Vec<String>,
+    /// Whether this draft places a 3D `WireConstraint` dimension.
+    is_3d: bool,
     /// Where the text goes (None: the dimension's default place).
     at: Option<Vec2>,
+    /// Transient relative text offset for 3D dimensions (`encode_text` in `dim_plane`).
+    wire_text: Option<Vec2>,
     checked_expr: String,
     preview_doc: Arc<solidcraft_engine::doc::Document>,
     preview: Arc<solidcraft_engine::doc::ModelState>,
@@ -194,7 +202,9 @@ impl DimensionDraft {
             "scale_sketch": self.scale_sketch,
             "scale_about_origin": self.scale_about_origin,
         });
-        if let Some(at) = self.at {
+        if !self.is_3d
+            && let Some(at) = self.at
+        {
             params["text_at"] = json!([at.x, at.y]);
         }
         previous_axis(self.sketch, &self.entities, &mut params);
@@ -209,7 +219,7 @@ impl DimensionDraft {
         let param = result.get("param").and_then(serde_json::Value::as_str).ok_or("The dimension value is unavailable")?;
         let state = crate::open_meshing::session_world(&scratch);
         let solved = state.sketch(self.sketch).ok_or("The dimension sketch is unavailable")?;
-        if !solved.report.ok() {
+        if !solved.report.shown_ok() {
             return Err("That value conflicts with the sketch constraints".into());
         }
         if let Some(kind) = solved.sketch.constraints.iter().find(|c| c.param.as_deref() == Some(param)).map(|c| &c.kind)
@@ -225,6 +235,15 @@ impl DimensionDraft {
             );
             if !value.is_finite() || value < 0.0 || (!allows_zero && value <= 0.0) {
                 return Err(if allows_zero { "Enter a non-negative dimension" } else { "Enter a dimension greater than zero" }.into());
+            }
+        }
+        if let Some(kind) = solved.sketch.wire_constraints.iter().find(|c| c.param.as_deref() == Some(param)).map(|c| &c.kind)
+            && !kind.is_angle()
+            && let Some(value) = kind.value()
+        {
+            let allows_zero = matches!(kind, WireConstraintKind::AxisDistance { .. } | WireConstraintKind::PlaneDistance { .. });
+            if !value.is_finite() || (!allows_zero && value <= 0.0) {
+                return Err(if allows_zero { "Enter a valid dimension" } else { "Enter a dimension greater than zero" }.into());
             }
         }
         Ok(scratch)
@@ -317,6 +336,62 @@ fn remember_axis(sketch: u64, entities: &[String], params: &serde_json::Value, r
     {
         AXIS.with(|axis| *axis.borrow_mut() = Some((sketch, entities.to_vec(), chosen.to_string())));
     }
+}
+
+/// Whether any operand of `entities` names 3D sketch geometry in the active sketch.
+pub(crate) fn dimension_is_3d(app: &SolveApp, entities: &[String]) -> bool {
+    let Some(sid) = app.session.active_sketch else { return false };
+    let world = crate::open_meshing::session_world(&app.session);
+    world.sketch(sid).is_some_and(|ss| entities.iter().any(|r| ss.sketch.is_3d_ref(r)))
+}
+
+/// Start placing/editing a 3D or planar dimension from a screen pointer click: 3D dimensions project
+/// the pointer ray onto the 3D dimension plane instead of the 2D sketch plane.
+pub fn begin_dimension_screen(app: &mut SolveApp, entities: Vec<String>, proj: &Proj, pos: Pos2) -> Result<(), String> {
+    if !dimension_is_3d(app, &entities) {
+        return Err("2D dimensions use sketch-plane placement".into());
+    }
+    let (param, expr, mut draft) = dimension_draft(app, entities, None)?;
+    if let Some(text) = draft_wire_text_from_screen(app, &param, &draft, proj, pos) {
+        draft.wire_text = Some(text);
+    }
+    if draft.driven {
+        PLACEMENT.with(|preview| *preview.borrow_mut() = None);
+        let params = json!({"entities": entities_value(&draft.entities), "driven": true});
+        AXIS.with(|axis| *axis.borrow_mut() = None);
+        let reply = app.run("sketch.dimension", params)?;
+        if let (Some(cid), Some(text)) = (reply.get("constraint").and_then(serde_json::Value::as_str), draft.wire_text) {
+            store_wire_text(app.session.uid, draft.sketch, cid, text);
+        }
+        app.set_status(tr!("sketch.dimension_added_driven"), false);
+        return Ok(());
+    }
+    let at_screen = draft_wire_screen_pos(app, &param, &draft, proj).unwrap_or(pos);
+    EDIT.with(|edit| {
+        *edit.borrow_mut() = Some(Edit {
+            param,
+            expr,
+            at: Some(at_screen),
+            fresh: FRESH,
+            wait: 10,
+            draft: Some(draft),
+            live: None,
+            selection: None,
+            owned: false,
+            typed: false,
+            shown: None,
+            pending: None,
+            caret: None,
+            sketch: None,
+            driven: None,
+            params: Default::default(),
+            sheet: None,
+            create_variable: None,
+            opened: next_opened(),
+        })
+    });
+    PLACEMENT.with(|preview| *preview.borrow_mut() = None);
+    Ok(())
 }
 
 /// Infer the measured value through the same command as scripts, without creating a real
@@ -416,6 +491,26 @@ pub fn live() -> Option<bool> {
     EDIT.with(|edit| edit.borrow().as_ref().and_then(|e| e.live.map(|l| l.typed)))
 }
 
+/// A click while the type-first value is open places its text at `pos` on the 3D dimension plane
+/// when editing a 3D draft (returns true), or returns false so the caller uses 2D sketch placement.
+pub fn pin_screen(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    EDIT.with(|edit| {
+        let mut edit = edit.borrow_mut();
+        let Some(e) = edit.as_mut() else { return false };
+        let Some(live) = e.live else { return false };
+        let Some(draft) = e.draft.as_mut() else { return false };
+        if !draft.is_3d {
+            return false;
+        }
+        if let Some(text) = draft_wire_text_from_screen(app, &e.param, draft, proj, pos) {
+            draft.wire_text = Some(text);
+        }
+        e.live = None;
+        e.fresh = if live.typed { FRESH - 1 } else { FRESH };
+        true
+    })
+}
+
 /// A click while the type-first value is open places its text there; the value keeps the
 /// keyboard (and what was typed).
 pub fn pin(app: &SolveApp, at: Vec2) {
@@ -505,9 +600,10 @@ fn dimension_draft(app: &SolveApp, entities: Vec<String>, at: Option<Vec2>) -> R
 /// The draft of one dimension: its parameter (for a driven one, its constraint id, since it
 /// has no parameter), the parameter's expression, and the scratch session it was added in.
 fn draft_of(app: &SolveApp, sketch: u64, entities: &[String], at: Option<Vec2>, driven: bool) -> Result<(String, String, DimensionDraft), String> {
+    let is_3d = dimension_is_3d(app, entities);
     let mut scratch = app.session.scratch();
     let mut params = json!({"entities": entities_value(entities), "driven": driven});
-    if let Some(at) = at {
+    if !is_3d && let Some(at) = at {
         params["text_at"] = json!([at.x, at.y]);
     }
     previous_axis(sketch, entities, &mut params);
@@ -515,10 +611,17 @@ fn draft_of(app: &SolveApp, sketch: u64, entities: &[String], at: Option<Vec2>, 
     let result = scratch.execute("sketch.dimension", &params).map_err(|e| e.to_string())?;
     remember_axis(sketch, entities, &params, &result);
     let (param, expr) = if driven {
-        let before =
+        let before_planar =
             app.session.doc.sketch(sketch).ok().map(|sk| sk.constraints.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap_or_default();
-        let added =
-            scratch.doc.sketch(sketch).ok().and_then(|sk| sk.constraints.iter().find(|c| c.driven && !before.contains(&c.id)).map(|c| c.id.clone()));
+        let before_wire =
+            app.session.doc.sketch(sketch).ok().map(|sk| sk.wire_constraints.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        let added = scratch.doc.sketch(sketch).ok().and_then(|sk| {
+            sk.constraints
+                .iter()
+                .find(|c| c.driven && !before_planar.contains(&c.id))
+                .map(|c| c.id.clone())
+                .or_else(|| sk.wire_constraints.iter().find(|c| c.driven && !before_wire.contains(&c.id)).map(|c| c.id.clone()))
+        });
         (added.ok_or("The driven dimension is unavailable")?, String::new())
     } else {
         let param = result.get("param").and_then(serde_json::Value::as_str).ok_or("This dimension has no editable value")?.to_string();
@@ -532,7 +635,9 @@ fn draft_of(app: &SolveApp, sketch: u64, entities: &[String], at: Option<Vec2>, 
         path: app.session.active_occurrence_path.clone(),
         pending: app.session.pending_moves.clone(),
         entities: entities.to_vec(),
-        at,
+        is_3d,
+        at: (!is_3d).then_some(at).flatten(),
+        wire_text: None,
         checked_expr: expr.clone(),
         preview: crate::open_meshing::session_world(&scratch),
         solve: next_solve(),
@@ -543,7 +648,7 @@ fn draft_of(app: &SolveApp, sketch: u64, entities: &[String], at: Option<Vec2>, 
         scale_sketch: app.preferences.first_dimension_scales,
         scale_about_origin: app.preferences.first_dimension_scales_about_origin,
     };
-    if !draft.preview.sketch(sketch).is_some_and(|solved| solved.report.ok()) {
+    if !draft.preview.sketch(sketch).is_some_and(|solved| solved.report.shown_ok()) {
         return Err("That dimension conflicts with the sketch constraints".into());
     }
     Ok((param, expr, draft))
@@ -558,13 +663,14 @@ struct Placement {
     path: Option<Vec<u64>>,
     pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
     entities: Vec<String>,
-    at: Vec2,
+    at: Option<Vec2>,
     draft: Option<(String, DimensionDraft)>,
 }
 
-fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
+fn placement_preview_at(app: &SolveApp, proj: Option<&Proj>, pointer: Option<Pos2>) -> Option<(String, DimensionDraft)> {
     let tool = app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension && !t.picks.is_empty())?;
-    let at = tool.hover.as_ref()?.0;
+    let is_3d = dimension_is_3d(app, &tool.picks);
+    let at = if is_3d { None } else { Some(tool.hover.as_ref()?.0) };
     PLACEMENT.with(|preview| {
         let mut preview = preview.borrow_mut();
         let current = preview.as_ref().is_some_and(|p| {
@@ -577,7 +683,7 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
                 && p.at == at
         });
         if !current {
-            let draft = dimension_draft(app, tool.picks.clone(), Some(at)).ok().map(|(param, _, draft)| (param, draft));
+            let draft = dimension_draft(app, tool.picks.clone(), at).ok().map(|(param, _, draft)| (param, draft));
             *preview = Some(Placement {
                 baseline: app.session.doc.clone(),
                 sketch: app.session.active_sketch,
@@ -589,8 +695,20 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
                 draft,
             });
         }
-        preview.as_ref().and_then(|p| p.draft.clone())
+        let mut out = preview.as_ref().and_then(|p| p.draft.clone())?;
+        if is_3d
+            && let (Some(proj), Some(pos)) = (proj, pointer)
+            && let Some(text) = draft_wire_text_from_screen(app, &out.0, &out.1, proj, pos)
+        {
+            out.1.wire_text = Some(text);
+        }
+        Some(out)
     })
+}
+
+#[cfg(test)]
+fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
+    placement_preview_at(app, None, None)
 }
 
 thread_local! {
@@ -612,6 +730,8 @@ thread_local! {
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
     /// The hovered sketch dimension's tooltip text, as drawn this frame (#25276).
     static HOVER_TIP: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Session-transient text offsets (DimFrame-relative `encode_text` coordinates) for placed 3D dimensions.
+    static WIRE_TEXT: RefCell<std::collections::HashMap<(u64, u64, String), Vec2>> = RefCell::new(std::collections::HashMap::new());
 }
 
 /// The tooltip of the sketch dimension under the pointer this frame: its parameter's name and
@@ -911,7 +1031,13 @@ fn freed(app: &SolveApp, constraint: &str) -> Option<(String, String)> {
     let sketch = app.session.active_sketch?;
     let mut scratch = app.session.scratch();
     scratch.execute("sketch.toggle_driven", &json!({"constraint": constraint, "driven": false})).ok()?;
-    let param = scratch.doc.sketch(sketch).ok()?.constraints.iter().find(|c| c.id == constraint)?.param.clone()?;
+    let sk = scratch.doc.sketch(sketch).ok()?;
+    let param = sk
+        .constraints
+        .iter()
+        .find(|c| c.id == constraint)
+        .and_then(|c| c.param.clone())
+        .or_else(|| sk.wire_constraints.iter().find(|c| c.id == constraint).and_then(|c| c.param.clone()))?;
     let expr = scratch.doc.param(&param)?.expr.clone();
     Some((param, expr))
 }
@@ -929,7 +1055,14 @@ fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<ser
             let param = app
                 .session
                 .active_sketch
-                .and_then(|sketch| app.session.doc.sketch(sketch).ok()?.constraints.iter().find(|c| c.id == constraint)?.param.clone())
+                .and_then(|sketch| {
+                    let sk = app.session.doc.sketch(sketch).ok()?;
+                    sk.constraints
+                        .iter()
+                        .find(|c| c.id == constraint)
+                        .and_then(|c| c.param.clone())
+                        .or_else(|| sk.wire_constraints.iter().find(|c| c.id == constraint).and_then(|c| c.param.clone()))
+                })
                 .ok_or("The dimension value is unavailable")?;
             change_value(app, &param, typed)
         });
@@ -1042,6 +1175,8 @@ fn change_value(app: &mut SolveApp, param: &str, typed: &str) -> Result<serde_js
 pub(crate) enum Dragged {
     /// A sketch dimension, by its constraint id: `sketch.dimension_text`.
     Sketch(String),
+    /// A 3D wire dimension: drags its transient `WIRE_TEXT` position on its dimension plane.
+    Sketch3d { sketch: u64, id: String, plane: Plane, frame: DimFrame },
     /// A drawing dimension, by its id: `drawing.dimension.edit` with `text_to_mm`, on paper.
     Drawing(u64),
     /// A drawing's note, by its id: `drawing.note.edit` with `at`, on paper from its sheet's corner
@@ -1077,6 +1212,28 @@ pub fn drag_start(app: &SolveApp, press: Pos2, press_sketch: Vec2, on_geometry: 
     true
 }
 
+/// Start dragging a planar or 3D dimension text under `press` using screen projection for 3D labels.
+pub fn drag_start_screen(app: &SolveApp, proj: &Proj, press: Pos2, on_geometry: bool) -> bool {
+    let Some(d) = DRAWN.with(|d| {
+        let id = hit_text(press).or_else(|| if on_geometry { None } else { hit(press) })?;
+        d.borrow().iter().find(|x| x.id == id).cloned()
+    }) else {
+        return false;
+    };
+    if let Some((sketch, plane, frame)) = d.wire {
+        let press_local = intersect_plane_screen(proj, &plane, press).unwrap_or(d.at);
+        begin_drag(app, Dragged::Sketch3d { sketch, id: d.id, plane, frame }, d.at, press_local);
+        return true;
+    }
+    let Some(sid) = crate::sketch_view::active_sketch(app) else { return false };
+    let world = crate::open_meshing::shown_world(app);
+    let Some(ss) = world.sketch(sid) else { return false };
+    let (o, dir) = proj.ray(press);
+    let Some(w) = ss.plane.intersect_ray(o, dir) else { return false };
+    begin_drag(app, Dragged::Sketch(d.id), d.at, ss.plane.to_local(w));
+    true
+}
+
 /// Start dragging `dragged`'s text, which is at `text` now, from the pointer at `press` (both in
 /// the sketch's coordinates, or on paper for a drawing's).
 pub(crate) fn begin_drag(app: &SolveApp, dragged: Dragged, text: Vec2, press: Vec2) {
@@ -1102,6 +1259,20 @@ pub(crate) fn dragged() -> Option<Dragged> {
     DRAG.with(|g| g.borrow().as_ref().and_then(|d| d.items.first().map(|(item, _)| item.clone())))
 }
 
+/// Move a dragged planar or 3D dimension label to follow pointer `pos` on screen.
+pub fn drag_to_screen(app: &mut SolveApp, proj: &Proj, pos: Pos2, sketch_plane_pos: Option<Vec2>) {
+    let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
+    if let Some((Dragged::Sketch3d { sketch, id, plane, frame }, from)) = drag.items.first() {
+        let Some(to) = intersect_plane_screen(proj, plane, pos) else { return };
+        let at = *from + (to - drag.press);
+        store_wire_text(app.session.uid, *sketch, id, encode_text(frame, at));
+        return;
+    }
+    if let Some(q) = sketch_plane_pos {
+        drag_to(app, q);
+    }
+}
+
 /// Move the dragged text so it follows the pointer (at `to`, sketch coordinates); one undo
 /// step for the whole drag.
 pub fn drag_to(app: &mut SolveApp, to: Vec2) {
@@ -1112,6 +1283,7 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
         let at = *from + by;
         let (command, params) = match item {
             Dragged::Sketch(id) => ("sketch.dimension_text", json!({"dimension": id, "at": [at.x, at.y]})),
+            Dragged::Sketch3d { .. } => continue,
             Dragged::Drawing(id) => ("drawing.dimension.edit", json!({"dimension": encode(*id), "set": {"text_to_mm": [at.x, at.y]}})),
             Dragged::Note(id) => ("drawing.note.edit", json!({"note": encode(*id), "set": {"at": [at.x, at.y]}})),
             Dragged::View(id) => ("drawing.view.move", json!({"view": encode(*id), "to_mm": [at.x, at.y]})),
@@ -1142,7 +1314,44 @@ pub fn label(k: &ConstraintKind, expr: Option<&str>, driven: bool, units: &str, 
 }
 
 fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, driven: bool, units: &str, decimals: u8, angle_decimals: u8) -> String {
-    let v = k.value().unwrap_or(0.0);
+    format_dim_label(
+        k.value().unwrap_or(0.0),
+        k.is_angle(),
+        radius_mark && matches!(k, ConstraintKind::Radius { .. }),
+        matches!(k, ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. }),
+        expr,
+        driven,
+        units,
+        decimals,
+        angle_decimals,
+    )
+}
+
+fn wire_label(k: &WireConstraintKind, expr: Option<&str>, driven: bool, units: &str, decimals: u8, angle_decimals: u8) -> String {
+    format_dim_label(
+        k.value().unwrap_or(0.0),
+        k.is_angle(),
+        matches!(k, WireConstraintKind::Radius { .. }),
+        false,
+        expr,
+        driven,
+        units,
+        decimals,
+        angle_decimals,
+    )
+}
+
+fn format_dim_label(
+    v: f64,
+    is_angle: bool,
+    radius_mark: bool,
+    diameter_mark: bool,
+    expr: Option<&str>,
+    driven: bool,
+    units: &str,
+    decimals: u8,
+    angle_decimals: u8,
+) -> String {
     // Retain deliberately authored trailing zeros in a four-place inch literal too.
     let authored_four = units == "in"
         && expr.is_some_and(|e| {
@@ -1153,15 +1362,17 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
         });
     let decimals = if authored_four { decimals.max(4) } else { decimals };
     // A length says its unit, as the value inputs and the pointer's coordinates do (#1155).
-    let num = if k.is_angle() {
+    let num = if is_angle {
         format!("{:.*}°", usize::from(angle_decimals.min(6)), v.to_degrees())
     } else {
         format!("{} {units}", crate::prefs::length_number(v, units, decimals))
     };
-    let num = match k {
-        ConstraintKind::Radius { .. } if radius_mark => format!("R{num}"),
-        ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => format!("Ø{num}"),
-        _ => num,
+    let num = if radius_mark {
+        format!("R{num}")
+    } else if diameter_mark {
+        format!("Ø{num}")
+    } else {
+        num
     };
     let plain = expr.is_none_or(|e| {
         let e = e.trim();
@@ -1201,18 +1412,31 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
         let e = edit.as_mut()?;
         let current = e.draft.as_ref()?.at;
+        let current_wire = e.draft.as_ref()?.wire_text;
+        let is_3d = e.draft.as_ref()?.is_3d;
         if let Some(live) = e.live.as_mut() {
             // The text follows the pointer once it leaves the pick.
             let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| proj.rect.contains(*p));
             if !live.moved && pointer.is_some_and(|p| live.origin.is_none_or(|o| o.distance(p) > 4.0)) {
                 live.moved = true;
             }
-            let hover = app.tool.as_ref().and_then(|t| t.hover.as_ref()).map(|h| h.0);
-            if live.moved
-                && let Some(at) = hover
-                && current != Some(at)
-            {
-                move_text(app, e, at);
+            if live.moved {
+                if is_3d {
+                    if let Some(pos) = pointer
+                        && let Some(text) = e.draft.as_ref().and_then(|d| draft_wire_text_from_screen(app, &e.param, d, proj, pos))
+                        && current_wire != Some(text)
+                        && let Some(d) = e.draft.as_mut()
+                    {
+                        d.wire_text = Some(text);
+                    }
+                } else {
+                    let hover = app.tool.as_ref().and_then(|t| t.hover.as_ref()).map(|h| h.0);
+                    if let Some(at) = hover
+                        && current != Some(at)
+                    {
+                        move_text(app, e, at);
+                    }
+                }
             }
         }
         let draft = e.draft.as_mut()?;
@@ -1226,7 +1450,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     // While a value is typed the whole sketch, its other dimensions included, is drawn as the
     // value would leave it (#11584); placing one only measures, so nothing moves.
     let typed = preview_world(app);
-    let draft = editor_draft.or_else(|| placing.then(|| placement_preview(app)).flatten());
+    let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| proj.rect.contains(*p));
+    let draft = editor_draft.or_else(|| placing.then(|| placement_preview_at(app, Some(proj), pointer)).flatten());
     let st = typed.clone().unwrap_or_else(|| crate::open_meshing::shown_world(app));
     let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else {
         DRAWN.with(|d| d.borrow_mut().clear());
@@ -1288,53 +1513,130 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     let mut placed: Vec<Rect> = Vec::new();
     let held = crate::sketch_group_canvas::held_set(&ss.sketch);
     let hidden = crate::sketch_group_canvas::hidden_set(&ss.sketch);
+    let comp_frame = owner_component_frame(app, ss.feature);
+    let cam_fallback_px = 2.0 * app.cam.half_height() / f64::from(proj.rect.height().max(1.0));
+    let wire_ours =
+        |c: &WireConstraint| draft.as_ref().is_some_and(|(param, _)| c.param.as_deref() == Some(param.as_str()) || (c.driven && c.id == *param));
+    let mut wire_items: Vec<(&solidcraft_engine::doc::SolvedSketch, &WireConstraint, bool)> =
+        sk.wire_constraints.iter().filter(|c| c.kind.is_dimension() && (typed.is_none() || !wire_ours(c))).map(|c| (ss, c, false)).collect();
+    if let Some(source) = draft_sketch {
+        wire_items.extend(source.sketch.wire_constraints.iter().filter(|c| c.kind.is_dimension() && wire_ours(c)).map(|c| (source, c, true)));
+    }
+    struct RenderItem<'a> {
+        id: &'a str,
+        param: &'a Option<String>,
+        driven: bool,
+        driven_param: &'a Option<String>,
+        is_draft: bool,
+        plane: Plane,
+        frame: DimFrame,
+        reach: [Option<(Vec2, Vec2)>; 2],
+        away: Vec2,
+        text: Option<Vec2>,
+        label: String,
+        failing: bool,
+        held: bool,
+        wire_drag: Option<(u64, Plane, DimFrame)>,
+        foot_world: Option<RecVec3>,
+    }
+    let mut items: Vec<RenderItem<'_>> = Vec::new();
     for (source, c, is_draft) in constraints {
         if !is_draft && (ss.sketch.view.hide_dimensions || hidden.contains(c.id.as_str())) {
             continue;
         }
-        let sk = &source.sketch;
+        let src_sk = &source.sketch;
         let centres = if is_draft { draft_centres.as_ref().unwrap_or(&centres) } else { &centres };
-        let to = |p: Vec2| proj.to_screen(source.plane.to_world(p));
-        // A draft is drawn as it will be added: with the preference it was made with.
         let half_axes =
             if is_draft { draft.as_ref().map_or(app.preferences.ellipse_axes, |(_, d)| d.half_axes) } else { app.preferences.ellipse_axes };
-        let Some(frame) = shown_frame(half_axes, sk, &c.kind, c.text) else { continue };
-        let anchor = match frame {
-            DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
-            DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
-            DimFrame::Angular { vertex, .. } => vertex,
-        };
-        let Some(px) = mm_per_pixel(to, anchor) else { continue };
+        let Some(frame) = shown_frame(half_axes, src_sk, &c.kind, c.text) else { continue };
+        let anchor = frame_anchor(&frame);
         let display_doc =
             if is_draft { draft.as_ref().map(|(_, d)| d.preview_doc.as_ref()).unwrap_or(app.session.doc.as_ref()) } else { app.session.doc.as_ref() };
         let expr = c.param.as_ref().and_then(|p| display_doc.param(p)).map(|p| p.expr.as_str());
-        let failing = source.report.failing.contains(&c.id);
-        let col = if failing {
-            crate::viewport::Conflict::glyph_colour(app, &tk)
-        } else if is_sel(&c.id) || hover.as_deref() == Some(c.id.as_str()) {
-            tk.accent
-        } else if !is_draft && held.contains(c.id.as_str()) {
-            // A group holds it: kept, not solved, until the group is ungrouped.
-            crate::prefs::dimension_colour(&app.preferences, c.driven).gamma_multiply(crate::sketch_group_canvas::HELD_FADE)
-        } else {
-            crate::prefs::dimension_colour(&app.preferences, c.driven)
-        };
-        let galley = painter.layout_no_wrap(
-            canvas_label(
-                frame_label(&frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
-                &app.session.doc.units,
-                app.ui.dimension_hide_design_unit,
-            ),
-            font.clone(),
-            col,
+        let label = canvas_label(
+            frame_label(&frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
+            &app.session.doc.units,
+            app.ui.dimension_hide_design_unit,
         );
+        let away = first_point(src_sk, &c.kind).and_then(|p| centres.get(p).copied()).unwrap_or(anchor);
+        let reach = dim_reach(src_sk, &c.kind);
+        let failing = source.report.failing.contains(&c.id);
+        items.push(RenderItem {
+            id: &c.id,
+            param: &c.param,
+            driven: c.driven,
+            driven_param: &c.driven_param,
+            is_draft,
+            plane: source.plane,
+            frame,
+            reach,
+            away,
+            text: c.text,
+            label,
+            failing,
+            held: !is_draft && held.contains(c.id.as_str()),
+            wire_drag: None,
+            foot_world: None,
+        });
+    }
+    for (source, c, is_draft) in wire_items {
+        if !is_draft && (ss.sketch.view.hide_dimensions || hidden.contains(c.id.as_str())) {
+            continue;
+        }
+        let stored_text =
+            if is_draft { draft.as_ref().and_then(|(_, d)| d.wire_text) } else { wire_text_for(app.session.uid, source.feature, &c.id) };
+        let Some(WireDimFrame { plane: dim_plane, frame, reach, away, foot_world }) =
+            wire_dim_frame(source, &c.kind, &comp_frame, &proj.cam, stored_text)
+        else {
+            continue;
+        };
+        let display_doc =
+            if is_draft { draft.as_ref().map(|(_, d)| d.preview_doc.as_ref()).unwrap_or(app.session.doc.as_ref()) } else { app.session.doc.as_ref() };
+        let expr = c.param.as_ref().and_then(|p| display_doc.param(p)).map(|p| p.expr.as_str());
+        let label = canvas_label(
+            wire_label(&c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
+            &app.session.doc.units,
+            app.ui.dimension_hide_design_unit,
+        );
+        let failing = source.report.wires.as_ref().is_some_and(|w| w.failing.contains(&c.id));
+        items.push(RenderItem {
+            id: &c.id,
+            param: &c.param,
+            driven: c.driven,
+            driven_param: &c.driven_param,
+            is_draft,
+            plane: dim_plane,
+            frame,
+            reach,
+            away,
+            text: stored_text,
+            label,
+            failing,
+            held: !is_draft && held.contains(c.id.as_str()),
+            wire_drag: (!is_draft).then_some((source.feature, dim_plane, frame)),
+            foot_world,
+        });
+    }
+    for item in items {
+        let to = |p: Vec2| proj.to_screen(item.plane.to_world(p));
+        let anchor = frame_anchor(&item.frame);
+        let Some(px) = mm_per_pixel_with_fallback(to, anchor, cam_fallback_px) else { continue };
+        let col = if item.failing {
+            crate::viewport::Conflict::glyph_colour(app, &tk)
+        } else if is_sel(item.id) || hover.as_deref() == Some(item.id) {
+            tk.accent
+        } else if item.held {
+            // A group holds it: kept, not solved, until the group is ungrouped.
+            crate::prefs::dimension_colour(&app.preferences, item.driven).gamma_multiply(crate::sketch_group_canvas::HELD_FADE)
+        } else {
+            crate::prefs::dimension_colour(&app.preferences, item.driven)
+        };
+        let galley = painter.layout_no_wrap(item.label, font.clone(), col);
         let size = galley.size() + vec2(6.0, 2.0);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
         // Unplaced linear dimensions sit outside the shape they measure.
-        let away = first_point(sk, &c.kind).and_then(|p| centres.get(p).copied()).unwrap_or(anchor);
-        let reach = dim_reach(sk, &c.kind);
-        let mut text = c.text.or_else(|| default_text(&frame, away, px, half));
-        let mut lay = dim_layout_reaching(&frame, text, px, half, reach);
+        let mut text = item.text.or_else(|| default_text(&item.frame, item.away, px, half));
+        let mut lay = dim_layout_reaching(&item.frame, text, px, half, item.reach);
         // #44: a text that would land on an already-drawn dimension's text steps to the next
         // row — across the dimension line for a linear one, out from the centre for the rest —
         // so stacked dimensions read as rows instead of one overwriting the next.
@@ -1344,12 +1646,12 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 break;
             }
             let row = (f64::from(size.y) + 2.0) * px;
-            let base = text.unwrap_or_else(|| default_text_offset(&frame, px, half));
-            text = Some(match frame {
+            let base = text.unwrap_or_else(|| default_text_offset(&item.frame, px, half));
+            text = Some(match item.frame {
                 DimFrame::Linear { .. } => base + Vec2::new(0.0, row * if base.y < 0.0 { -1.0 } else { 1.0 }),
                 _ => base + base.normalized().unwrap_or(Vec2::X) * row,
             });
-            lay = dim_layout_reaching(&frame, text, px, half, reach);
+            lay = dim_layout_reaching(&item.frame, text, px, half, item.reach);
         }
         let stroke = Stroke::new(1.0, col);
         let rim = app.preferences.dimension_rim.then_some(tk.sketch_halo);
@@ -1372,15 +1674,20 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 }
             }
         }
+        if let Some(foot) = item.foot_world
+            && let Some(fp) = proj.to_screen(foot)
+        {
+            painter.circle_filled(fp, 2.5, col);
+        }
         let Some(tc) = to(lay.text) else { continue };
         let r = Rect::from_center_size(tc, size);
-        if is_draft {
+        if item.is_draft {
             DRAFT_TEXT.with(|d| d.set(Some(r)));
         }
         placed.push(r);
         painter.rect_filled(r, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(0.85));
         painter.galley(r.min + vec2(3.0, 1.0), galley, col);
-        if matches!(frame, DimFrame::ArcLength { .. }) {
+        if matches!(item.frame, DimFrame::ArcLength { .. }) {
             // The arc-length mark over the value.
             let c0 = pos2_mid_top(r);
             let pts: Vec<Pos2> = (0..=12)
@@ -1388,15 +1695,15 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 .collect();
             painter.add(Shape::line(pts, stroke));
         }
-        if is_draft && !placing {
+        if item.is_draft && !placing {
             EDIT.with(|edit| {
                 if let Some(e) = edit.borrow_mut().as_mut() {
                     e.at = Some(tc);
                 }
             });
-        } else if !is_draft {
-            let driven = c.driven.then(|| c.driven_param.clone()).flatten();
-            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, at: lay.text });
+        } else if !item.is_draft {
+            let driven = item.driven.then(|| item.driven_param.clone()).flatten();
+            drawn.push(Drawn { id: item.id.to_string(), param: item.param.clone(), driven, text: r, segs, at: lay.text, wire: item.wire_drag });
         }
     }
     // #25276: the hovered dimension names its parameter and expression, so it can be reused
@@ -1429,6 +1736,92 @@ pub(crate) fn mm_per_pixel(to: impl Fn(Vec2) -> Option<Pos2>, at: Vec2) -> Optio
     let longest = [Vec2::X, Vec2::Y].into_iter().filter_map(|d| to(at + d)).map(|p| a.distance(p)).reduce(f32::max)?;
     let px = 1.0 / f64::from(longest).max(1e-9);
     px.is_finite().then_some(px)
+}
+
+fn mm_per_pixel_with_fallback(to: impl Fn(Vec2) -> Option<Pos2>, at: Vec2, fallback: f64) -> Option<f64> {
+    let a = to(at)?;
+    let longest = [Vec2::X, Vec2::Y].into_iter().filter_map(|d| to(at + d)).map(|p| (p - a).length()).reduce(f32::max)?;
+    if longest <= 1e-4 {
+        return (fallback.is_finite() && fallback > 0.0).then_some(fallback);
+    }
+    let px = 1.0 / f64::from(longest);
+    px.is_finite().then_some(px)
+}
+
+fn frame_anchor(frame: &DimFrame) -> Vec2 {
+    match *frame {
+        DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
+        DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
+        DimFrame::Angular { vertex, .. } => vertex,
+    }
+}
+
+fn wire_text_for(uid: u64, sketch: u64, id: &str) -> Option<Vec2> {
+    WIRE_TEXT.with(|m| m.borrow().get(&(uid, sketch, id.to_string())).copied())
+}
+
+fn store_wire_text(uid: u64, sketch: u64, id: &str, text: Vec2) {
+    WIRE_TEXT.with(|m| {
+        m.borrow_mut().insert((uid, sketch, id.to_string()), text);
+    });
+}
+
+fn owner_component_frame(app: &SolveApp, sketch: u64) -> solidcraft_engine::doc::Mat {
+    let owner = app.session.doc.feature(sketch).map(|f| f.component).unwrap_or(0);
+    if owner == app.session.active_component {
+        app.session.active_component_frame()
+    } else {
+        app.session.placed_document().component_transform(owner)
+    }
+}
+
+fn wire_dim_frame(
+    ss: &solidcraft_engine::doc::SolvedSketch,
+    kind: &WireConstraintKind,
+    comp_frame: &solidcraft_engine::doc::Mat,
+    cam: &solidcraft_viewport::Camera,
+    stored_text: Option<Vec2>,
+) -> Option<WireDimFrame> {
+    let apply_p = |q: RecVec3| solidcraft_engine::doc::apply_point(comp_frame, q);
+    let apply_v = |v: RecVec3| solidcraft_engine::doc::apply_vector(comp_frame, v);
+    let axis_dir_world = match kind {
+        WireConstraintKind::AxisDistance { axis, .. } => Some(apply_v(axis.unit())),
+        _ => None,
+    };
+    let target_plane_world = match kind {
+        WireConstraintKind::PlaneDistance { plane, .. } | WireConstraintKind::PlaneAngle { plane, .. } => {
+            plane.frame().map(|(o_local, n_local)| (apply_p(o_local), apply_v(n_local)))
+        }
+        _ => None,
+    };
+    sketch_wire_dim_frame(&ss.sketch, kind, &ss.plane, axis_dir_world, target_plane_world, cam.basis(), stored_text)
+}
+
+fn draft_wire_plane_frame(app: &SolveApp, param: &str, draft: &DimensionDraft, proj: &Proj) -> Option<(Plane, DimFrame)> {
+    let ss = draft.preview.sketch(draft.sketch)?;
+    let c = ss.sketch.wire_constraints.iter().find(|c| c.param.as_deref() == Some(param) || (c.driven && c.id == param))?;
+    let comp_frame = owner_component_frame(app, ss.feature);
+    let wf = wire_dim_frame(ss, &c.kind, &comp_frame, &proj.cam, draft.wire_text)?;
+    Some((wf.plane, wf.frame))
+}
+
+fn draft_wire_text_from_screen(app: &SolveApp, param: &str, draft: &DimensionDraft, proj: &Proj, pos: Pos2) -> Option<Vec2> {
+    let (plane, frame) = draft_wire_plane_frame(app, param, draft, proj)?;
+    let at = intersect_plane_screen(proj, &plane, pos)?;
+    Some(encode_text(&frame, at))
+}
+
+fn draft_wire_screen_pos(app: &SolveApp, param: &str, draft: &DimensionDraft, proj: &Proj) -> Option<Pos2> {
+    let (plane, frame) = draft_wire_plane_frame(app, param, draft, proj)?;
+    let ss = draft.preview.sketch(draft.sketch)?;
+    let c = ss.sketch.wire_constraints.iter().find(|c| c.param.as_deref() == Some(param) || (c.driven && c.id == param))?;
+    let anchor = frame_anchor(&frame);
+    let cam_fallback_px = 2.0 * app.cam.half_height() / f64::from(proj.rect.height().max(1.0));
+    let px = mm_per_pixel_with_fallback(|q| proj.to_screen(plane.to_world(q)), anchor, cam_fallback_px)?;
+    let label = wire_label(&c.kind, None, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals);
+    let half = Vec2::new(label.len() as f64 * 4.0 * px + 3.0 * px, 9.0 * px);
+    let lay = dim_layout_reaching(&frame, draft.wire_text, px, half, [None, None]);
+    proj.to_screen(plane.to_world(lay.text))
 }
 
 /// A point a dimension measures (for the shape it belongs to).
@@ -1937,6 +2330,12 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                 }
                 Ok(_) if e.sheet.is_some() => {}
                 Ok(reply) => {
+                    if let Some(draft) = &e.draft
+                        && draft.is_3d
+                        && let (Some(cid), Some(text)) = (reply.get("constraint").and_then(serde_json::Value::as_str), draft.wire_text)
+                    {
+                        store_wire_text(app.session.uid, draft.sketch, cid, text);
+                    }
                     finish_dimension(app);
                     // A new dimension defines its parameter; an edited one renames its own (#4071).
                     // The sentence comes from the catalog, so it reads in the interface language (#8863).

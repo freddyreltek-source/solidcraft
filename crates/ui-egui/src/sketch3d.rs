@@ -17,11 +17,12 @@
 //! The Older sketch move handles preference gives a clicked drawn point arrows of its own instead.
 
 use solidcraft_engine::geom::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use egui::{Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcore_record::{Vec2, Vec3};
+use solidcraft_engine::geom::Plane;
 
 use crate::SolveApp;
 use crate::tools::Tool;
@@ -29,9 +30,61 @@ use crate::viewport::{Hit, Proj, pick_3d};
 use solidcraft_engine::sketch::WireEnd;
 use solidcraft_theme::Tokens;
 
+/// Active 3D drawing triad plane while sketching a 3D line (cycled with Tab).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TriadPlane {
+    #[default]
+    Xy,
+    Yz,
+    Xz,
+}
+
+impl TriadPlane {
+    pub fn next(self) -> Self {
+        match self {
+            TriadPlane::Xy => TriadPlane::Yz,
+            TriadPlane::Yz => TriadPlane::Xz,
+            TriadPlane::Xz => TriadPlane::Xy,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            TriadPlane::Xy => TriadPlane::Xz,
+            TriadPlane::Yz => TriadPlane::Xy,
+            TriadPlane::Xz => TriadPlane::Yz,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TriadPlane::Xy => "XY",
+            TriadPlane::Yz => "YZ",
+            TriadPlane::Xz => "XZ",
+        }
+    }
+
+    /// World unit axes `(u, v, normal)` for this triad plane in the sketch's local triad frame.
+    fn axes(self, sketch_plane: &Plane) -> (Vec3, Vec3, Vec3) {
+        let [ax, ay, az] = solidcraft_engine::sketch::triad_frame_axes(sketch_plane);
+        match self {
+            TriadPlane::Xy => (ax, ay, az),
+            TriadPlane::Yz => (ay, az, ax),
+            TriadPlane::Xz => (ax, az, ay),
+        }
+    }
+
+    fn plane_at(self, anchor: Vec3, sketch_plane: &Plane) -> Option<Plane> {
+        let (u, v, _) = self.axes(sketch_plane);
+        Plane::new(anchor, u, v)
+    }
+}
+
 thread_local! {
     /// Points of the curve being drawn in 3D (with the tool they belong to).
     static CHAIN: RefCell<(Option<&'static str>, Vec<Vec3>)> = const { RefCell::new((None, Vec::new())) };
+    /// Active triad plane for 3D line drawing and whether Tab explicitly chose it for the current chain.
+    static TRIAD: Cell<(TriadPlane, bool)> = const { Cell::new((TriadPlane::Xy, false)) };
     /// The selected drawn 3D point (wire id, fit index), for Delete.
     static SELECTED: RefCell<Option<(String, usize)>> = const { RefCell::new(None) };
     /// A drawn point being dragged.
@@ -76,6 +129,197 @@ pub fn active(app: &SolveApp) -> bool {
     // asked for, which would place a drag's frame, every moved body again (#6325).
     let Some(sketch) = app.session.active_sketch else { return false };
     crate::open_meshing::session_world(&app.session).sketch(sketch).is_some_and(|ss| ss.sketch.view.three_d)
+}
+
+/// Currently selected triad plane for 3D line drawing.
+pub fn active_triad_plane() -> TriadPlane {
+    TRIAD.get().0
+}
+
+fn line_cmd(cmd: &str) -> bool {
+    matches!(cmd, "sketch.line" | "sketch.line3d")
+}
+
+/// Whether a 3D line drawing tool (`sketch.line` in 3D sketch or `sketch.line3d`) is active.
+pub(crate) fn is_line_tool(app: &SolveApp) -> bool {
+    active(app) && app.tool.as_ref().is_some_and(|t| line_cmd(t.cmd))
+}
+
+fn line_anchor_for(app: &SolveApp, tool: &Tool) -> Option<Vec3> {
+    if !active(app) || !line_cmd(tool.cmd) {
+        return None;
+    }
+    CHAIN.with(|c| {
+        let c = c.borrow();
+        (c.0 == Some(tool.cmd)).then(|| c.1.last().copied()).flatten()
+    })
+}
+
+/// The start point of the active 3D line segment being rubber-banded, if one has been placed.
+pub(crate) fn active_line_anchor(app: &SolveApp) -> Option<Vec3> {
+    let tool = app.tool.as_ref()?;
+    line_anchor_for(app, tool)
+}
+
+fn reset_line_dim_box(tool: &mut Tool) {
+    tool.dim_history.clear();
+    tool.dims = vec![crate::sketch_dims::DimBox::new("Length", solidcraft_engine::doc::expr::Kind::Length)];
+    tool.dims_stage = 1;
+    tool.dims_focus = true;
+}
+
+/// Intercept Tab (to cycle XY / YZ / XZ triad plane) and initial numeric digits (to focus the
+/// 3D line Length box) before global CAD shortcuts run.
+pub(crate) fn handle_line_keys(app: &mut SolveApp, ctx: &egui::Context) {
+    if !is_line_tool(app) {
+        TRIAD.set((TriadPlane::Xy, false));
+        return;
+    }
+    if ctx.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx) {
+        return;
+    }
+    let box_id = crate::sketch_dims::box_id(0);
+    let focused = ctx.memory(|m| m.focused());
+    let anchor = active_line_anchor(app);
+    // Cycle XY / YZ / XZ on Tab while viewport or Length box has keyboard (autocomplete already claimed its Tab).
+    if focused.is_none_or(|id| id == box_id) {
+        let shift_tab = ctx.input_mut(|i| {
+            let shift = i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
+            let plain = !shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+            if shift || plain {
+                let is_tab = |e: &egui::Event| {
+                    matches!(e, egui::Event::Key { key: egui::Key::Tab, modifiers, .. } if !modifiers.ctrl && !modifiers.alt && !modifiers.command)
+                };
+                i.events.retain(|e| !is_tab(e));
+                i.raw.events.retain(|e| !is_tab(e));
+                Some(shift)
+            } else {
+                None
+            }
+        });
+        if let Some(backward) = shift_tab {
+            let cur = TRIAD.get().0;
+            let next = if backward { cur.prev() } else { cur.next() };
+            TRIAD.set((next, true));
+            if let (Some(rect), Some(pos)) = (app.viewport.rect, ctx.input(|i| i.pointer.latest_pos()))
+                && rect.contains(pos)
+            {
+                let proj = crate::viewport::projection(app, rect);
+                let h = point_at(app, &proj, pos);
+                HOVER.with(|x| *x.borrow_mut() = h);
+            }
+            ctx.memory_mut(|m| {
+                m.move_focus(egui::FocusDirection::None);
+                if anchor.is_some() || focused == Some(box_id) {
+                    m.request_focus(box_id);
+                }
+            });
+            return;
+        }
+    }
+    if anchor.is_some() && focused.is_none() {
+        let digit = ctx.input(|i| {
+            !i.modifiers.command
+                && !i.modifiers.alt
+                && i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Text(text) if text.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.')))
+        });
+        if digit {
+            ctx.memory_mut(|m| m.request_focus(box_id));
+        }
+    }
+}
+
+/// Start and effective end of the active 3D line segment (respecting a locked typed `Length`).
+pub(crate) fn line_segment_end(app: &SolveApp, tool: &Tool) -> Option<(Vec3, Vec3)> {
+    let start = line_anchor_for(app, tool)?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let ss = app.session.active_sketch.and_then(|s| st.sketch(s))?;
+    let raw = HOVER.with(|h| *h.borrow()).map(|(p, _)| p).unwrap_or(start);
+    let end = end_for_length(app, tool, ss.plane, start, raw);
+    Some((start, end))
+}
+
+fn end_for_length(app: &SolveApp, tool: &Tool, sketch_plane: Plane, start: Vec3, raw: Vec3) -> Vec3 {
+    let Some(len) = crate::sketch_dims::locked_value(app, tool, "Length").filter(|v| v.is_finite() && *v > 1e-9) else {
+        return raw;
+    };
+    solidcraft_engine::sketch::wire_segment_end_for_length(start, raw, len, TRIAD.get().0.axes(&sketch_plane).0)
+}
+
+/// Place the active 3D line segment (applying a driving `Distance` dimension when `Length` was
+/// typed), then continue the chain from the placed endpoint.
+pub(crate) fn commit_line_segment(app: &mut SolveApp, tool: &mut Tool) -> bool {
+    let Some((start, end)) = line_segment_end(app, tool) else { return false };
+    place_line_segment(app, tool, start, end)
+}
+
+fn place_line_segment(app: &mut SolveApp, tool: &mut Tool, start: Vec3, end: Vec3) -> bool {
+    if let Err(err) = crate::sketch_dims::validate(app, tool) {
+        app.set_status(err, true);
+        return true;
+    }
+    if start.dist(end) <= 1e-9 {
+        return true;
+    }
+    let locked_expr = crate::sketch_dims::locked_expression(tool, "Length").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if tool.cmd == "sketch.line3d" && locked_expr.is_none() {
+        let mut c = chain();
+        if !repeats(&c, end) {
+            c.push(end);
+            set_chain(Some(tool.cmd), c);
+        }
+        reset_line_dim_box(tool);
+        return true;
+    }
+    if tool.cmd == "sketch.line3d" {
+        let buffered = chain();
+        if buffered.len() >= 2 {
+            let pts: Vec<Value> = buffered.iter().map(|p| json!([p.x, p.y, p.z])).collect();
+            if let Err(e) = app.run("sketch.line3d", json!({ "points": pts })) {
+                app.set_status(e, true);
+                return true;
+            }
+        }
+    }
+    let r = match (locked_expr.as_deref(), tool.cmd == "sketch.line", on_plane(app, start), on_plane(app, end)) {
+        (Some(expr), true, Some(qa), Some(qb)) => app.run(
+            "sketch.draw.dimensioned",
+            json!({
+                "command": "sketch.line",
+                "params": {"points": [[qa.x, qa.y], [qb.x, qb.y]], "infer": true},
+                "dimensions": {"length": expr},
+                "as_drawn": false,
+                "locate": false
+            }),
+        ),
+        (None, true, Some(qa), Some(qb)) => app.run("sketch.line", json!({"points": [[qa.x, qa.y], [qb.x, qb.y]], "infer": true})),
+        (Some(expr), _, _, _) => app.run(
+            "sketch.draw.dimensioned",
+            json!({
+                "command": "sketch.line3d",
+                "params": {"points": [[start.x, start.y, start.z], [end.x, end.y, end.z]]},
+                "dimensions": {"length": expr},
+                "as_drawn": false,
+                "locate": false
+            }),
+        ),
+        (None, _, _, _) => app.run("sketch.line3d", json!({"points": [[start.x, start.y, start.z], [end.x, end.y, end.z]]})),
+    };
+    match r {
+        Err(e) => app.set_status(e, true),
+        Ok(reply) => {
+            if let Some(defined) = reply.get("defined").and_then(Value::as_array)
+                && let [name] = defined.iter().filter_map(Value::as_str).collect::<Vec<_>>().as_slice()
+            {
+                app.set_status(format!("Parameter `{name}` defined"), false);
+            }
+            set_chain(Some(tool.cmd), vec![end]);
+            reset_line_dim_box(tool);
+        }
+    }
+    true
 }
 
 fn takes(cmd: &str) -> bool {
@@ -128,16 +372,20 @@ pub fn drawing(app: &SolveApp) -> bool {
     active(app) && app.tool.as_ref().is_some_and(|tool| takes(tool.cmd))
 }
 
+fn shown_sketch_world(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::doc::ModelState> {
+    crate::dim_view::preview_world(app).unwrap_or_else(|| crate::open_meshing::shown_world(app))
+}
+
 /// Points drawn in 3D: (wire id, fit index, point).
 fn drawn_points(app: &SolveApp) -> Vec<(String, usize, Vec3)> {
-    let st = crate::open_meshing::session_world(&app.session);
+    let st = shown_sketch_world(app);
     let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
     ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()).flat_map(|w| w.fit.iter().enumerate().map(|(i, p)| (w.id.clone(), i, *p))).collect()
 }
 
 /// Included 3D reference points in the active sketch: (point, link is lost).
 fn linked_points(app: &SolveApp) -> Vec<(Vec3, bool)> {
-    let st = crate::open_meshing::session_world(&app.session);
+    let st = shown_sketch_world(app);
     let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
     let sk = &ss.sketch;
     if sk.view.hide_points || sk.view.hide_projected {
@@ -159,7 +407,7 @@ fn linked_points(app: &SolveApp) -> Vec<(Vec3, bool)> {
 /// The control polygons of the control point splines drawn in 3D: each one's control points in
 /// order.
 pub fn control_polygons(app: &SolveApp) -> Vec<Vec<Vec3>> {
-    let st = crate::open_meshing::session_world(&app.session);
+    let st = shown_sketch_world(app);
     let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
     ss.sketch.wires.iter().filter(|w| w.control.is_some()).map(|w| w.fit.clone()).collect()
 }
@@ -176,7 +424,7 @@ fn seg_ray_closest(a: Vec3, b: Vec3, o: Vec3, d: Vec3) -> Vec3 {
 }
 
 /// The 3D point under the cursor and what it snapped to: a drawn 3D point, a model vertex, a
-/// point on a model edge or face, a sketch point, or the sketch plane.
+/// point on a model edge or face, a sketch point, or the active triad/sketch plane.
 pub fn point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec3, &'static str)> {
     for (_, _, p) in drawn_points(app) {
         if proj.to_screen(p).is_some_and(|s| s.distance(pos) < 8.0) {
@@ -190,6 +438,10 @@ pub fn point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec3, &'stati
     }
     let st = crate::open_meshing::session_world(&app.session);
     let ss = app.session.active_sketch.and_then(|s| st.sketch(s))?;
+    let line_tool = is_line_tool(app);
+    let (triad, manual_triad) = if line_tool { TRIAD.get() } else { (TriadPlane::Xy, false) };
+    let anchor = if line_tool { active_line_anchor(app).unwrap_or(ss.plane.origin) } else { ss.plane.origin };
+    let target_plane = if line_tool { triad.plane_at(anchor, &ss.plane).unwrap_or(ss.plane) } else { ss.plane };
     let (o, d) = proj.ray(pos);
     for h in pick_3d(app, proj, pos) {
         match h {
@@ -211,11 +463,11 @@ pub fn point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec3, &'stati
                     .min_by(|p, q| (*p - o).cross(d).len().total_cmp(&(*q - o).cross(d).len()))?;
                 return Some((best, "Edge"));
             }
-            Hit::Face { point, .. } => return Some((point, "Face")),
+            Hit::Face { point, .. } if !(manual_triad && active_line_anchor(app).is_some()) => return Some((point, "Face")),
             _ => {}
         }
     }
-    ss.plane.intersect_ray(o, d).map(|w| (w, "Plane"))
+    target_plane.intersect_ray(o, d).map(|w| (w, if manual_triad { triad.label() } else { "Plane" }))
 }
 
 /// The sketch-plane coordinates of `p` when it lies on the plane.
@@ -384,17 +636,17 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
             let r = app.run("sketch.point3d", json!({"point": [p.x, p.y, p.z]}));
             report(app, r);
         }
-        "sketch.line" => {
-            if let Some(a) = chain().last().copied() {
-                let r = match (on_plane(app, a), on_plane(app, p)) {
-                    (Some(qa), Some(qb)) => app.run("sketch.line", json!({"points": [[qa.x, qa.y], [qb.x, qb.y]], "infer": true})),
-                    _ => app.run("sketch.line3d", json!({"points": [[a.x, a.y, a.z], [p.x, p.y, p.z]]})),
-                };
-                report(app, r);
+        "sketch.line" | "sketch.line3d" => {
+            if let Some(start) = chain().last().copied() {
+                let st = crate::open_meshing::session_world(&app.session);
+                if let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) {
+                    let end = end_for_length(app, tool, ss.plane, start, p);
+                    place_line_segment(app, tool, start, end);
+                }
+            } else {
+                set_chain(Some(tool.cmd), vec![p]);
+                reset_line_dim_box(tool);
             }
-            let mut c = chain();
-            c.push(p);
-            set_chain(Some(tool.cmd), c);
         }
         "sketch.arc.three_point" | "sketch.arc3d" => {
             let mut c = chain();
@@ -477,6 +729,7 @@ pub fn finish(app: &mut SolveApp) -> bool {
         report(app, r);
     }
     set_chain(Some(cmd), Vec::new());
+    TRIAD.set((TriadPlane::Xy, false));
     true
 }
 
@@ -487,9 +740,16 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
         return true;
     }
     let hover = HOVER.with(|h| *h.borrow());
+    let st = crate::open_meshing::session_world(&app.session);
+    let ss_plane = app.session.active_sketch.and_then(|s| st.sketch(s)).map(|ss| ss.plane);
+    let segment_end = line_segment_end(app, t);
+    let shown_hover = match (hover, segment_end) {
+        (Some((_, label)), Some((_, end))) => Some((end, label)),
+        _ => hover,
+    };
     // The planar Control Point Spline tool draws its own preview until its curve has left the
     // plane, or the cursor is where a click would lift it.
-    let lifting = lifts(t.cmd) && active(app) && (lifted(t.cmd) || hover.is_some_and(|(h, _)| on_plane(app, h).is_none()));
+    let lifting = lifts(t.cmd) && active(app) && (lifted(t.cmd) || shown_hover.is_some_and(|(h, _)| on_plane(app, h).is_none()));
     if !lifting && (!takes(t.cmd) || !active(app)) {
         return false;
     }
@@ -503,8 +763,14 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
     } else {
         Vec::new()
     };
+    if is_line_tool(app)
+        && let Some(sketch_plane) = ss_plane
+        && let Some(anchor) = pts.last().copied().or(Some(sketch_plane.origin))
+    {
+        paint_triad(painter, proj, anchor, &sketch_plane, TRIAD.get().0, !pts.is_empty());
+    }
     let mut all: Vec<Pos2> = pts.iter().filter_map(|p| proj.to_screen(*p)).collect();
-    if let Some((h, label)) = hover
+    if let Some((h, label)) = shown_hover
         && let Some(s) = proj.to_screen(h)
     {
         if t.cmd != "sketch.point" && !pts.is_empty() {
@@ -564,6 +830,55 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
         painter.add(Shape::line(all, stroke));
     }
     true
+}
+
+/// Draw the XYZ triad at `anchor` highlighting the active `TriadPlane` (`XY`, `YZ`, or `XZ`).
+fn paint_triad(painter: &egui::Painter, proj: &Proj, anchor: Vec3, sketch_plane: &Plane, triad: TriadPlane, show_active_quad: bool) {
+    crate::scenario::publish_count(
+        "sketch3d:triad_plane",
+        match triad {
+            TriadPlane::Xy => 0.0,
+            TriadPlane::Yz => 1.0,
+            TriadPlane::Xz => 2.0,
+        },
+    );
+    let Some(base) = proj.to_screen(anchor) else { return };
+    if !base.is_finite() {
+        return;
+    }
+    let axes = solidcraft_engine::sketch::triad_frame_axes(sketch_plane);
+    // Screen-consistent world arm length (~28 px at `anchor`).
+    let px_step = axes.into_iter().filter_map(|d| proj.to_screen(anchor + d).map(|p| (p - base).length())).fold(0.0_f32, f32::max);
+    if px_step <= 1e-4 {
+        return;
+    }
+    let arm = 28.0 / f64::from(px_step);
+    let tk = Tokens::get();
+    let active_axes = match triad {
+        TriadPlane::Xy => [true, true, false],
+        TriadPlane::Yz => [false, true, true],
+        TriadPlane::Xz => [true, false, true],
+    };
+    let axis_cols = [tk.axis_x, tk.axis_y, tk.axis_z];
+    if show_active_quad {
+        let (u, v, _) = triad.axes(sketch_plane);
+        let qpts: Vec<Pos2> = [anchor, anchor + u * (arm * 0.7), anchor + (u + v) * (arm * 0.7), anchor + v * (arm * 0.7)]
+            .into_iter()
+            .filter_map(|w| proj.to_screen(w))
+            .collect();
+        if qpts.len() == 4 {
+            painter.add(Shape::convex_polygon(qpts.clone(), tk.accent.gamma_multiply(0.14), Stroke::new(1.0, tk.accent.gamma_multiply(0.65))));
+        }
+        for (axis, (col, on)) in axes.into_iter().zip(axis_cols.into_iter().zip(active_axes)) {
+            if let Some(tip) = proj.to_screen(anchor + axis * arm) {
+                let c = if on { col } else { col.gamma_multiply(0.35) };
+                painter.line_segment([base, tip], Stroke::new(if on { 2.0 } else { 1.0 }, c));
+            }
+        }
+        if let Some(badge) = proj.to_screen(anchor + (u + v) * (arm * 0.8)) {
+            painter.text(badge, egui::Align2::CENTER_CENTER, triad.label(), egui::FontId::proportional(tk.font_micro), tk.accent);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

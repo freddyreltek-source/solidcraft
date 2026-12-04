@@ -16,12 +16,14 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
+
+use crate::dims::{DimFrame, in_sector};
 
 use crate::linalg::{self, Mat};
 use crate::model::{CEILING_CONSTRAINTS, Result, Sketch, SketchError, in_range3};
 use crate::union_find::{find, union};
-use crate::wire::{Wire, arc_from_3_points, arc_polyline};
+use crate::wire::{Wire, arc_from_3_points, arc_polyline, arc_sweep};
 
 #[path = "wire_dual.rs"]
 mod dual;
@@ -425,6 +427,34 @@ impl WireConstraintKind {
     /// Whether it can be solved now: a model plane it is held to has been resolved.
     fn resolved(&self) -> bool {
         self.plane().is_none_or(|p| p.frame().is_some())
+    }
+
+    /// Display name matching planar `ConstraintKind::name` where shared, plus 3D-specific kinds.
+    pub fn name(&self) -> &'static str {
+        match self {
+            WireConstraintKind::Coincident { .. } => "Coincident",
+            WireConstraintKind::PointOnLine { .. } => "Coincident",
+            WireConstraintKind::PointOnCurve { .. } => "Coincident",
+            WireConstraintKind::Fix { .. } => "Fix",
+            WireConstraintKind::AlongAxis { axis: Axis::X, .. } => "Along X",
+            WireConstraintKind::AlongAxis { axis: Axis::Y, .. } => "Along Y",
+            WireConstraintKind::AlongAxis { axis: Axis::Z, .. } => "Along Z",
+            WireConstraintKind::Distance { .. } => "Distance",
+            WireConstraintKind::AxisDistance { axis: Axis::X, .. } => "Distance X",
+            WireConstraintKind::AxisDistance { axis: Axis::Y, .. } => "Distance Y",
+            WireConstraintKind::AxisDistance { axis: Axis::Z, .. } => "Distance Z",
+            WireConstraintKind::Angle { .. } => "Angle",
+            WireConstraintKind::Radius { .. } => "Radius",
+            WireConstraintKind::Parallel { .. } => "Parallel",
+            WireConstraintKind::ParallelToPlane { .. } => "Parallel",
+            WireConstraintKind::Perpendicular { .. } => "Perpendicular",
+            WireConstraintKind::Collinear { .. } => "Collinear",
+            WireConstraintKind::Equal { .. } => "Equal",
+            WireConstraintKind::Tangent { .. } => "Tangent",
+            WireConstraintKind::OnPlane { .. } => "On Plane",
+            WireConstraintKind::PlaneDistance { .. } => "Plane Distance",
+            WireConstraintKind::PlaneAngle { .. } => "Plane Angle",
+        }
     }
 
     /// Whether it is a dimension (it has a value).
@@ -891,6 +921,118 @@ impl Sketch {
         self.drawn_wire(&p.wire).and_then(|w| w.fit.get(p.index)).copied()
     }
 
+    /// Resolve a UI `Sel::SketchPoint` or canonical wire-point reference to a drawn [`WirePoint`]
+    /// and its canonical command ref (`"<wire>.<index>"` or `"<wire>"` for a 1-point wire).
+    /// Accepts `"{sketch}:{wire}:{index}"` only when `active_sketch` matches (or is `None`),
+    /// after ruling out any planar point whose own custom id matches `r`.
+    pub fn resolve_wire_point_ref(&self, active_sketch: Option<u64>, r: &str) -> Option<(WirePoint, String)> {
+        if self.point_index(r).is_some() {
+            return None;
+        }
+        if let Some(p) = self.wire_point(r) {
+            return Some((p, r.to_string()));
+        }
+        let local = strip_sketch_wire_prefix(active_sketch, r)?;
+        let (wire, idx) = local.rsplit_once(':')?;
+        let dot_ref = format!("{wire}.{idx}");
+        let p = self.wire_point(&dot_ref)?;
+        let canonical = if self.drawn_wire(&p.wire).is_some_and(|w| w.fit.len() == 1) { p.wire.clone() } else { format!("{}.{}", p.wire, p.index) };
+        Some((p, canonical))
+    }
+
+    /// Resolve a 3D point operand from either canonical wire notation (`"<wire>.<idx>"`, `"<wire>.start"`,
+    /// `"<wire>.end"`, `"<wire>"`) or viewport selection encoding (`"{sketch}:{wire}:{idx}"`),
+    /// including 1-point included wires whose `"fit"` list is empty. Returns `None` for planar 2D points.
+    pub fn wire_point_operand_ref(&self, active_sketch: Option<u64>, r: &str) -> Option<String> {
+        if self.point_index(r).is_some() {
+            return None;
+        }
+        if let Some((_, canonical)) = self.resolve_wire_point_ref(active_sketch, r) {
+            return Some(canonical);
+        }
+        if self.linked_wire(r).is_some_and(|w| w.pts.len() == 1) {
+            return Some(r.to_string());
+        }
+        if let Some((id, role)) = r.rsplit_once('.')
+            && self.linked_wire(id).is_some()
+            && matches!(role, "start" | "end")
+        {
+            return Some(r.to_string());
+        }
+        let local = strip_sketch_wire_prefix(active_sketch, r)?;
+        let (wire, idx) = local.rsplit_once(':')?;
+        (idx == "0" && self.linked_wire(wire).is_some_and(|w| w.pts.len() == 1)).then(|| wire.to_string())
+    }
+
+    /// Where any 3D point operand (`"w1.0"`, `"w1"`, linked `"w2.start"`, or planar point/line end) is in world space.
+    /// Uses `plane` directly for 2D points and curves so mapped display sketches stay consistent across component frames.
+    pub fn wire_operand_world_at(&self, p: &WirePoint, plane: &Plane) -> Option<Vec3> {
+        if let Some(at) = self.wire_point_at(p) {
+            return Some(at);
+        }
+        if let Some(w) = self.linked_wire(&p.wire) {
+            return match p.index {
+                0 => w.pts.first().copied(),
+                1 if w.pts.len() > 1 => w.pts.last().copied(),
+                _ => None,
+            };
+        }
+        if p.index == 0
+            && let Some(pos2) = self.point_index(&p.wire).and_then(|i| self.point(i))
+        {
+            return Some(plane.to_world(pos2));
+        }
+        if let Some(crate::model::CurveKind::Line { a, b }) = self.curve_index(&p.wire).and_then(|i| self.curves.get(i)).map(|c| &c.kind) {
+            let point_id = match p.index {
+                0 => *a,
+                1 => *b,
+                _ => return None,
+            };
+            return self.point(point_id).map(|pos2| plane.to_world(pos2));
+        }
+        self.operand(&Ids::of(self), p).map(|op| match op {
+            Op::Moving(v) | Op::Fixed(v) => v,
+        })
+    }
+
+    /// World coordinates of `k`'s point operands in `k.points()` order using `plane` for any 2D refs.
+    pub fn wire_constraint_points_world(&self, k: &WireConstraintKind, plane: &Plane) -> Option<Vec<Vec3>> {
+        k.points().iter().map(|p| self.wire_operand_world_at(p, plane)).collect()
+    }
+
+    /// World midpoint and unit direction of a 3D line/arc, linked 3D wire, or 2D sketch line.
+    pub fn wire_curve_mid_world_at(&self, id: &str, plane: &Plane) -> Option<(Vec3, Option<Vec3>)> {
+        if let Some(w) = self.wires.get(self.wire_index(id)?) {
+            let pts = if w.pts.len() >= 2 { &w.pts } else { &w.fit };
+            let total: f64 = pts.windows(2).map(|seg| seg[0].dist(seg[1])).sum();
+            let mut acc = 0.0;
+            for seg in pts.windows(2) {
+                let len = seg[0].dist(seg[1]);
+                if acc + len >= total * 0.5 && len > 0.0 {
+                    let t = (total * 0.5 - acc) / len;
+                    return Some((seg[0].lerp(seg[1], t), (seg[1] - seg[0]).normalized()));
+                }
+                acc += len;
+            }
+            return pts.first().map(|p| (*p, None));
+        }
+        let ci = self.curve_index(id)?;
+        let poly = self.polyline(ci);
+        let total: f64 = poly.windows(2).map(|seg| seg[0].dist(seg[1])).sum();
+        let mut acc = 0.0;
+        for seg in poly.windows(2) {
+            let len = seg[0].dist(seg[1]);
+            if acc + len >= total * 0.5 && len > 0.0 {
+                let t = (total * 0.5 - acc) / len;
+                let mid = plane.to_world(seg[0].lerp(seg[1], t));
+                let dir = (plane.to_world(seg[1]) - plane.to_world(seg[0])).normalized();
+                return Some((mid, dir));
+            }
+            acc += len;
+        }
+        poly.first().map(|p| (plane.to_world(*p), None))
+    }
+
     /// A point a 3D constraint may be held to (#10616), by reference: a drawn 3D point
     /// ([`Sketch::wire_point`]), the start or end of a 3D curve included from the model
     /// (`<curve>.start`, `.end`, or an included point's own id), or a 2D point of the sketch.
@@ -911,6 +1053,12 @@ impl Sketch {
         Some(WirePoint { wire: id.to_string(), index })
     }
 
+    /// Whether `r` names 3D sketch geometry: a drawn 3D point, a drawn or included 3D curve, or
+    /// an included curve's end.
+    pub fn is_3d_ref(&self, r: &str) -> bool {
+        self.wire_point(r).is_some() || self.wire_index(r).is_some() || r.rsplit_once('.').is_some_and(|(id, _)| self.wire_index(id).is_some())
+    }
+
     /// A 3D curve included from the model, by id.
     fn linked_wire(&self, id: &str) -> Option<&Wire> {
         self.wires.iter().find(|w| w.id == id && w.link.is_some() && !w.pts.is_empty())
@@ -927,7 +1075,8 @@ impl Sketch {
         self.curve_operand(&Ids::of(self), id).is_some()
     }
 
-    fn is_drawn_arc(&self, id: &str) -> bool {
+    /// Whether `id` is a drawn 3D arc.
+    pub fn is_drawn_arc(&self, id: &str) -> bool {
         self.drawn_wire(id).is_some_and(|w| w.arc.is_some())
     }
 
@@ -1093,11 +1242,19 @@ impl Sketch {
         Ok(id)
     }
 
-    /// An Angle between two drawn 3D lines, value unset: lines that meet at an end (or are
-    /// joined there) are measured from that end, as the corner a drawing shows.
+    /// An Angle between two line operands (drawn 3D lines, included straight model edges, or
+    /// 2D lines), value unset: lines that meet at an end (or are joined there) are measured from
+    /// that end, as the corner a drawing shows.
     pub fn angle_kind(&self, a: &str, b: &str) -> Option<WireConstraintKind> {
-        let line = |id: &str| self.drawn_wire(id).filter(|w| w.fit.len() == 2 && w.arc.is_none());
-        let (la, lb) = (line(a)?, line(b)?);
+        let ids = Ids::of(self);
+        let endpoints = |id: &str| -> Option<[Vec3; 2]> {
+            if let Some(w) = self.drawn_wire(id).filter(|w| w.fit.len() == 2 && w.arc.is_none()) {
+                return Some([w.fit[0], w.fit[1]]);
+            }
+            let ops = self.curve_operand(&ids, id)?;
+            (ops.len() == 2 && !self.is_drawn_arc(id)).then(|| [ops[0].at(), ops[1].at()])
+        };
+        let (pa, pb) = (endpoints(a)?, endpoints(b)?);
         let joined = |p: WirePoint, q: WirePoint| {
             self.wire_constraints
                 .iter()
@@ -1107,8 +1264,8 @@ impl Sketch {
             |a_reversed: bool, b_reversed: bool| WireConstraintKind::Angle { a: a.to_string(), b: b.to_string(), a_reversed, b_reversed, value: 0.0 };
         for ia in [0usize, 1] {
             for ib in [0usize, 1] {
-                let meet = matches!((la.fit.get(ia), lb.fit.get(ib)), (Some(p), Some(q)) if p.dist(*q) < MEET)
-                    || joined(WirePoint { wire: a.to_string(), index: ia }, WirePoint { wire: b.to_string(), index: ib });
+                let meet =
+                    pa[ia].dist(pb[ib]) < MEET || joined(WirePoint { wire: a.to_string(), index: ia }, WirePoint { wire: b.to_string(), index: ib });
                 if meet {
                     return Some(angle(ia == 1, ib == 1));
                 }
@@ -2122,6 +2279,188 @@ fn group_rank(blocks: &[Block], n: usize, rows: usize, x: &[f64], work: &mut f64
         }
     }
     linalg::rank_counted(&j, 1e-8, work, WORK_BUDGET)
+}
+
+/// Strip an optional numeric `{sketch}:` prefix from a wire point reference, rejecting another sketch's points.
+pub fn strip_sketch_wire_prefix(active_sketch: Option<u64>, r: &str) -> Option<&str> {
+    let Some((owner, rest)) = r.split_once(':') else {
+        return Some(r);
+    };
+    if let Ok(owner_id) = owner.parse::<u64>() { active_sketch.is_none_or(|a| a == owner_id).then_some(rest) } else { Some(r) }
+}
+
+/// Screen-aligned framing of a 3D wireframe dimension for viewport rendering and dragging.
+#[derive(Clone, Debug)]
+pub struct WireDimFrame {
+    /// Local 3D plane containing the dimension extensions and label.
+    pub plane: Plane,
+    /// Dimension layout frame in `plane` coordinates.
+    pub frame: DimFrame,
+    /// Endpoint reach hints in `plane` coordinates for angular extension legs.
+    pub reach: [Option<(Vec2, Vec2)>; 2],
+    /// Anchor point in `plane` coordinates to keep labels offset away from geometry.
+    pub away: Vec2,
+    /// Projected foot point on a reference plane for point-to-plane dimensions.
+    pub foot_world: Option<Vec3>,
+}
+
+fn wire_view_perp(dir: Vec3, up: Vec3, right: Vec3, back: Vec3, fallback: Vec3) -> Vec3 {
+    let orient = |p: Vec3| {
+        let dot_up = p.dot(up);
+        if dot_up.abs() > 1e-4 {
+            if dot_up < 0.0 { -p } else { p }
+        } else if p.dot(right) < 0.0 {
+            -p
+        } else {
+            p
+        }
+    };
+    if let Some(p) = back.cross(dir).normalized() {
+        return orient(p);
+    }
+    for cand in [fallback, up, right, Vec3::Z, Vec3::Y, Vec3::X] {
+        if let Some(p) = cand.cross(dir).normalized() {
+            return orient(p);
+        }
+    }
+    Vec3::Y
+}
+
+fn wire_rays_vertex_3d(a0: Vec3, ua: Vec3, b0: Vec3, vb: Vec3) -> Vec3 {
+    let w = a0 - b0;
+    let b = ua.dot(vb);
+    let d = ua.dot(w);
+    let e = vb.dot(w);
+    let denom = 1.0 - b * b;
+    if denom.abs() <= 1e-8 {
+        return (a0 + b0) * 0.5;
+    }
+    let s = (b * e - d) / denom;
+    let t = (e - b * d) / denom;
+    ((a0 + ua * s) + (b0 + vb * t)) * 0.5
+}
+
+/// Compute the 3D framing plane and dimension frame for a 3D wireframe constraint.
+pub fn wire_dim_frame(
+    sk: &Sketch,
+    kind: &WireConstraintKind,
+    sketch_plane: &Plane,
+    axis_dir_world: Option<Vec3>,
+    target_plane_world: Option<(Vec3, Vec3)>,
+    cam_basis: (Vec3, Vec3, Vec3),
+    stored_text: Option<Vec2>,
+) -> Option<WireDimFrame> {
+    let ops = sk.wire_constraint_points_world(kind, sketch_plane)?;
+    let (right, up, back) = cam_basis;
+    match kind {
+        WireConstraintKind::Distance { .. } => {
+            let (pa, pb) = (*ops.first()?, *ops.get(1)?);
+            let delta = pb - pa;
+            let len = delta.len();
+            let x = delta.normalized().unwrap_or(sketch_plane.x);
+            let y = wire_view_perp(x, up, right, back, sketch_plane.normal());
+            let plane = Plane::new(pa, x, y)?;
+            let p1 = Vec2::new(len, 0.0);
+            let frame = DimFrame::Linear { p0: Vec2::ZERO, p1, dir: Vec2::X };
+            let away = (Vec2::ZERO + p1) * 0.5;
+            Some(WireDimFrame { plane, frame, reach: [None, None], away, foot_world: None })
+        }
+        WireConstraintKind::AxisDistance { axis, .. } => {
+            let (pa, pb) = (*ops.first()?, *ops.get(1)?);
+            let dir = axis_dir_world.and_then(|v| v.normalized()).unwrap_or_else(|| axis.unit());
+            let delta = pb - pa;
+            let lateral = delta - dir * delta.dot(dir);
+            let y = lateral.normalized().unwrap_or_else(|| wire_view_perp(dir, up, right, back, sketch_plane.normal()));
+            let plane = Plane::new(pa, dir, y)?;
+            let p1 = plane.to_local(pb);
+            let frame = DimFrame::Linear { p0: Vec2::ZERO, p1, dir: Vec2::X };
+            let away = (Vec2::ZERO + p1) * 0.5;
+            Some(WireDimFrame { plane, frame, reach: [None, None], away, foot_world: None })
+        }
+        WireConstraintKind::PlaneDistance { .. } => {
+            let pq = *ops.first()?;
+            let (o, n_raw) = target_plane_world?;
+            let n = n_raw.normalized()?;
+            let foot = pq - n * (pq - o).dot(n);
+            let diff = pq - foot;
+            let x = diff.normalized().unwrap_or(n);
+            let y = wire_view_perp(x, up, right, back, sketch_plane.x);
+            let plane = Plane::new(foot, x, y)?;
+            let p1 = Vec2::new(diff.len(), 0.0);
+            let frame = DimFrame::Linear { p0: Vec2::ZERO, p1, dir: Vec2::X };
+            let away = (Vec2::ZERO + p1) * 0.5;
+            Some(WireDimFrame { plane, frame, reach: [None, None], away, foot_world: Some(foot) })
+        }
+        WireConstraintKind::Angle { a_reversed, b_reversed, .. } => {
+            let (a0, a1, b0, b1) = (*ops.first()?, *ops.get(1)?, *ops.get(2)?, *ops.get(3)?);
+            let (a_near, a_far) = if *a_reversed { (a1, a0) } else { (a0, a1) };
+            let (b_near, b_far) = if *b_reversed { (b1, b0) } else { (b0, b1) };
+            let ua = (a_far - a_near).normalized().unwrap_or(sketch_plane.x);
+            let vb = (b_far - b_near).normalized().unwrap_or(sketch_plane.y);
+            let vertex = if a_near.dist(b_near) < 1e-4 { (a_near + b_near) * 0.5 } else { wire_rays_vertex_3d(a_near, ua, b_near, vb) };
+            let x = ua;
+            let perp = vb - ua * ua.dot(vb);
+            let y = perp.normalized().unwrap_or_else(|| wire_view_perp(x, up, right, back, sketch_plane.normal()));
+            let sweep = ua.cross(vb).len().atan2(ua.dot(vb));
+            let plane = Plane::new(vertex, x, y)?;
+            let mut frame = DimFrame::Angular { vertex: Vec2::ZERO, d0: Vec2::X, sweep };
+            if let (Some(t), DimFrame::Angular { d0, sweep, .. }) = (stored_text, frame)
+                && !in_sector(d0, sweep, t)
+                && in_sector(-d0, sweep, t)
+            {
+                frame = DimFrame::Angular { vertex: Vec2::ZERO, d0: -d0, sweep };
+            }
+            let reach = [Some((plane.to_local(a_near), plane.to_local(a_far))), Some((plane.to_local(b_near), plane.to_local(b_far)))];
+            Some(WireDimFrame { plane, frame, reach, away: Vec2::ZERO, foot_world: None })
+        }
+        WireConstraintKind::PlaneAngle { .. } => {
+            let (a0, a1) = (*ops.first()?, *ops.get(1)?);
+            let (o, n_raw) = target_plane_world?;
+            let n = n_raw.normalized()?;
+            let (p_start, p_end) = if (a1 - a0).dot(n) < 0.0 { (a1, a0) } else { (a0, a1) };
+            let dir = (p_end - p_start).normalized()?;
+            let denom = dir.dot(n);
+            let vertex = if denom.abs() > 1e-8 {
+                let t = (o - p_start).dot(n) / denom;
+                p_start + dir * t
+            } else {
+                let mid = (p_start + p_end) * 0.5;
+                mid - n * (mid - o).dot(n)
+            };
+            let proj_dir = dir - n * dir.dot(n);
+            let x = proj_dir.normalized().unwrap_or_else(|| wire_view_perp(n, up, right, back, sketch_plane.x));
+            let y = n;
+            let sweep = dir.cross(x).len().atan2(dir.dot(x));
+            let plane = Plane::new(vertex, x, y)?;
+            let frame = DimFrame::Angular { vertex: Vec2::ZERO, d0: Vec2::X, sweep };
+            let reach = [Some((plane.to_local(p_start), plane.to_local(p_end))), None];
+            Some(WireDimFrame { plane, frame, reach, away: Vec2::ZERO, foot_world: None })
+        }
+        WireConstraintKind::Radius { .. } => {
+            let (p0, p1, p2) = (*ops.first()?, *ops.get(1)?, *ops.get(2)?);
+            let arc = arc_from_3_points(p0, p1, p2)?;
+            let u = (p0 - arc.center).normalized()?;
+            let v = arc.normal.cross(u).normalized()?;
+            let plane = Plane::new(arc.center, u, v)?;
+            let frame = DimFrame::Radial { center: Vec2::ZERO, radius: arc.radius, diameter: false, arc: Some((0.0, arc_sweep(&arc))) };
+            Some(WireDimFrame { plane, frame, reach: [None, None], away: Vec2::ZERO, foot_world: None })
+        }
+        _ => None,
+    }
+}
+
+/// Orthonormal `[x, y, z]` unit axes for the local 3D sketch triad derived from `sketch_plane`.
+pub fn triad_frame_axes(sketch_plane: &Plane) -> [Vec3; 3] {
+    let ax = sketch_plane.x.normalized().unwrap_or(Vec3::X);
+    let ay = sketch_plane.y.normalized().unwrap_or(Vec3::Y);
+    let az = ax.cross(ay).normalized().unwrap_or_else(|| sketch_plane.normal());
+    [ax, ay, az]
+}
+
+/// Endpoint along the ray from `start` toward `raw` (or `fallback_dir`) at length `len`.
+pub fn wire_segment_end_for_length(start: Vec3, raw: Vec3, len: f64, fallback_dir: Vec3) -> Vec3 {
+    let dir = (raw - start).normalized().unwrap_or(fallback_dir);
+    start + dir * len
 }
 
 #[cfg(test)]

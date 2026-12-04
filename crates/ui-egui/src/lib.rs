@@ -4488,7 +4488,15 @@ impl SolveApp {
     /// origin planes for Project ([`SolveApp::picking_project_geometry`], #10778), which keep a
     /// hidden Origin hidden.
     pub fn origin_visible(&self) -> bool {
-        self.origin_shown() || self.picking_plane()
+        self.origin_shown() || self.picking_plane() || self.dimension_picks_3d_plane()
+    }
+
+    /// Is the Dimension tool in an active 3D sketch ready for an optional plane target (e.g. a 3D
+    /// point or line was picked while Origin visibility is Automatic rather than explicitly hidden)?
+    pub fn dimension_picks_3d_plane(&self) -> bool {
+        self.tool.as_ref().is_some_and(|t| t.kind == tools::Kind::Dimension && !t.picks.is_empty())
+            && sketch3d::active(self)
+            && self.session.visibility.origin_hidden != Some(true)
     }
 
     /// Is Create Sketch open, waiting for its plane?
@@ -5434,6 +5442,7 @@ impl SolveApp {
             // A digit for a construction line's Length box is not a shortcut (#10258).
             if !self.preferences.workspace_follows_view || workspace::focused_sketch(self).is_some() {
                 sketch_construction::claim_typed_length(self, ctx);
+                sketch3d::handle_line_keys(self, ctx);
             }
             if !self.embedded {
                 toolbar::shortcuts(self, ctx);
@@ -5489,6 +5498,7 @@ impl SolveApp {
             }
             if !self.preferences.workspace_follows_view || workspace::focused_sketch(self).is_some() {
                 sketch_construction::claim_typed_length(self, ctx);
+                sketch3d::handle_line_keys(self, ctx);
             }
             toolbar::shortcuts(self, ctx);
         }

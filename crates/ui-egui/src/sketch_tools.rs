@@ -2305,6 +2305,14 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     let stands = |id: &str| {
         ss.sketch.curve_index(id).is_some()
             || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
+            || (dimension
+                && (ss.sketch.is_3d_ref(id)
+                    || solidcraft_engine::sketch::OriginPlane::from_name(id).is_some()
+                    || app
+                        .session
+                        .doc
+                        .find_feature(id)
+                        .is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionPlane { .. }))))
             || ss.sketch.resolve_point(id).is_some()
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
             || matches!(id, "x" | "y")
