@@ -23,7 +23,7 @@ use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
 use solidcore_record::Vec2;
 use solidcraft_engine::Sel;
-use solidcraft_engine::geom::{Plane, Vec3 as RecVec3};
+use solidcraft_kernel::api::record::{Plane, Vec3 as RecVec3};
 use solidcraft_engine::sketch::{
     ConstraintKind, DimFrame, WireConstraint, WireConstraintKind, WireDimFrame, chain_centres, default_text, default_text_offset, dim_frame_at,
     dim_layout_reaching, dim_reach, encode_text, wire_dim_frame as sketch_wire_dim_frame,
@@ -3240,4 +3240,17 @@ mod tests {
         assert!(!editing(), "{:?}", h.app.status);
         cancel();
     }
+}
+
+fn intersect_plane_screen(proj: &crate::viewport::Proj, plane: &Plane, pos: egui::Pos2) -> Option<Vec2> {
+    let (origin, direction) = proj.ray(pos);
+    let normal = plane.x.cross(plane.y);
+    let denom = direction.dot(normal);
+    if denom.abs() < 1e-12 {
+        return None;
+    }
+    let t = (plane.origin - origin).dot(normal) / denom;
+    let p = origin + direction * t;
+    let rel = p - plane.origin;
+    Some(Vec2::new(rel.dot(plane.x), rel.dot(plane.y)))
 }

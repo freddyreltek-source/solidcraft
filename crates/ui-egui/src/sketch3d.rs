@@ -22,7 +22,7 @@ use std::cell::{Cell, RefCell};
 use egui::{Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcore_record::{Vec2, Vec3};
-use solidcraft_engine::geom::Plane;
+use solidcraft_kernel::api::record::Plane;
 
 use crate::SolveApp;
 use crate::tools::Tool;

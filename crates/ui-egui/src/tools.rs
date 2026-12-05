@@ -2022,9 +2022,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             } else if let Ok(v) = serde_json::from_str::<Value>(id) {
                 if let Some(axis) = v.get("axis").and_then(Value::as_str) {
                     let dir = match axis {
-                        "X" => Some(solidcraft_engine::geom::Vec3::X),
-                        "Y" => Some(solidcraft_engine::geom::Vec3::Y),
-                        "Z" => Some(solidcraft_engine::geom::Vec3::Z),
+                        "X" => Some(solidcore_record::Vec3::X),
+                        "Y" => Some(solidcore_record::Vec3::Y),
+                        "Z" => Some(solidcore_record::Vec3::Z),
                         _ => None,
                     };
                     if let Some(dir) = dir {
@@ -2033,7 +2033,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
                     }
                 } else if let Some(face) = v.get("face").and_then(|f| f.as_array()).filter(|a| a.len() == 3)
                     && let (Some(x), Some(y), Some(z)) = (face[0].as_f64(), face[1].as_f64(), face[2].as_f64())
-                    && let Some(sp) = proj.to_screen(solidcraft_engine::geom::Vec3::new(x, y, z))
+                    && let Some(sp) = proj.to_screen(solidcore_record::Vec3::new(x, y, z))
                 {
                     highlight_point(painter, sp);
                 } else if let Some(sp) = external_pick_screen_pos(app, &v, proj) {
