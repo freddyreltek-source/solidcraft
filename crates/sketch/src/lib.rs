@@ -311,6 +311,7 @@ pub use wire_solve::WireConstraintKind;
 pub use wire_solve::WireDimFrame;
 pub use wire_solve::WirePoint;
 pub use wire_solve::WireReport;
+pub use wire_solve::plane_intersect_ray_local;
 pub use wire_solve::strip_sketch_wire_prefix;
 pub use wire_solve::triad_frame_axes;
 pub use wire_solve::wire_dim_frame;

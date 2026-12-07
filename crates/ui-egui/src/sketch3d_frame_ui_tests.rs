@@ -1365,3 +1365,30 @@ fn tab_cycles_3d_line_triad_planes_and_typed_length_creates_driving_dimension() 
     assert!((w.fit[0].dist(w.fit[1]) - 18.0).abs() < 1e-6);
     assert!((w.fit[1].y - 30.0).abs() < 1e-6, "segment stays on local YZ plane: {:?}", w.fit);
 }
+
+#[test]
+fn context_menu_along_axis_constrains_selected_3d_line() {
+    use solidcraft_engine::sketch::{Axis, WireConstraintKind};
+    let (mut h, sketch, ids) = two_skew_3d_lines("CtxAlongAxis3d");
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(!items.iter().any(|i| i.id == "sketch.constraint.along_axis"));
+
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: ids[0].clone(), sketch: None }];
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let along_x =
+        items.iter().find(|i| i.id == "sketch.constraint.along_axis" && i.label == "Along X").cloned().expect("Along X action on selected 3D line");
+    assert!(items.iter().any(|i| i.id == "sketch.constraint.along_axis" && i.label == "Along Y"));
+    assert!(items.iter().any(|i| i.id == "sketch.constraint.along_axis" && i.label == "Along Z"));
+
+    crate::context_menu::run_item(&mut h.app, &along_x, egui::Pos2::ZERO);
+    h.frames(2);
+    let state = h.app.session.world_state().unwrap();
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(&c.kind, WireConstraintKind::AlongAxis { line, axis } if *line == ids[0] && *axis == Axis::X)),
+        "{:?}",
+        sk.wire_constraints
+    );
+    let dir = wire_direction(&h, sketch, &ids[0]);
+    assert!(dir.y.abs() < 1e-6 && dir.z.abs() < 1e-6, "line should be aligned along X: {dir:?}");
+}

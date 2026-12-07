@@ -23,11 +23,11 @@ use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
 use solidcore_record::Vec2;
 use solidcraft_engine::Sel;
-use solidcraft_kernel::api::record::{Plane, Vec3 as RecVec3};
 use solidcraft_engine::sketch::{
     ConstraintKind, DimFrame, WireConstraint, WireConstraintKind, WireDimFrame, chain_centres, default_text, default_text_offset, dim_frame_at,
-    dim_layout_reaching, dim_reach, encode_text, wire_dim_frame as sketch_wire_dim_frame,
+    dim_layout_reaching, dim_reach, encode_text, plane_intersect_ray_local, wire_dim_frame as sketch_wire_dim_frame,
 };
+use solidcraft_kernel::api::record::{Plane, Vec3 as RecVec3};
 
 use crate::SolveApp;
 use crate::viewport::Proj;
@@ -1797,6 +1797,11 @@ fn wire_dim_frame(
     sketch_wire_dim_frame(&ss.sketch, kind, &ss.plane, axis_dir_world, target_plane_world, cam.basis(), stored_text)
 }
 
+fn intersect_plane_screen(proj: &Proj, plane: &Plane, pos: Pos2) -> Option<Vec2> {
+    let (origin, direction) = proj.ray(pos);
+    plane_intersect_ray_local(plane, origin, direction)
+}
+
 fn draft_wire_plane_frame(app: &SolveApp, param: &str, draft: &DimensionDraft, proj: &Proj) -> Option<(Plane, DimFrame)> {
     let ss = draft.preview.sketch(draft.sketch)?;
     let c = ss.sketch.wire_constraints.iter().find(|c| c.param.as_deref() == Some(param) || (c.driven && c.id == param))?;
@@ -3240,17 +3245,4 @@ mod tests {
         assert!(!editing(), "{:?}", h.app.status);
         cancel();
     }
-}
-
-fn intersect_plane_screen(proj: &crate::viewport::Proj, plane: &Plane, pos: egui::Pos2) -> Option<Vec2> {
-    let (origin, direction) = proj.ray(pos);
-    let normal = plane.x.cross(plane.y);
-    let denom = direction.dot(normal);
-    if denom.abs() < 1e-12 {
-        return None;
-    }
-    let t = (plane.origin - origin).dot(normal) / denom;
-    let p = origin + direction * t;
-    let rel = p - plane.origin;
-    Some(Vec2::new(rel.dot(plane.x), rel.dot(plane.y)))
 }

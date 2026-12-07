@@ -2463,6 +2463,12 @@ pub fn wire_segment_end_for_length(start: Vec3, raw: Vec3, len: f64, fallback_di
     start + dir * len
 }
 
+/// Intersect a 3D ray `(origin, direction)` with `plane` and return local plane coordinates.
+pub fn plane_intersect_ray_local(plane: &Plane, origin: Vec3, direction: Vec3) -> Option<Vec2> {
+    let hit = plane.intersect_ray(origin, direction)?;
+    Some(plane.to_local(hit))
+}
+
 #[cfg(test)]
 #[path = "wire_solve_tests.rs"]
 mod tests;

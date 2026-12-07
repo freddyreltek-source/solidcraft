@@ -2527,6 +2527,12 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         })
         .collect();
     c.extend(align);
+    let wire_lines: Vec<String> = curves.iter().filter(|id| ss.sketch.is_drawn_line(id)).cloned().collect();
+    if !wire_lines.is_empty() && wire_lines.len() == curves.len() && points.is_empty() {
+        for (axis, label) in [("x", "Along X"), ("y", "Along Y"), ("z", "Along Z")] {
+            c.push(cmd(app, "sketch.constraint.along_axis", label).with(json!({ "lines": wire_lines, "axis": axis })));
+        }
+    }
     // The rows this menu had before #5501 keep their order; the ones it adds follow, in
     // toolbar order.
     let before = legacy_constraint_order(l, rounds.len(), p, curves.len(), n);
